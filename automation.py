@@ -35,7 +35,9 @@ A6_RESUME_SOC  = 45    # setelah A2, A6 baru boleh ON lagi di SOC ini
 
 # Kalibrasi SOC (A8): AC ditahan OFF siang hari sampai baterai penuh
 CALIB_FILE     = os.path.expanduser("~/bluetti_last_calibration.txt")
+CALIB_START_FILE = os.path.expanduser("~/bluetti_calibration_start.txt")
 CALIB_DAYS     = 30
+CALIB_TRY_DAYS = 3     # belum penuh setelah 3 hari: berhenti, coba lagi minggu berikutnya
 CALIB_HOLD_SEC = 1800  # SOC harus bertahan 100% selama ini
 
 # ================================================================
@@ -61,6 +63,7 @@ _a2_lock = False
 _grid_outage = False
 _stale_logged = False
 _calib_date = None
+_calib_start = None   # hari pertama percobaan kalibrasi yang belum berhasil
 _a8_date = None       # tanggal A8 terakhir mematikan AC
 _timers = {"A2": None, "A4": None, "GRID": None, "CALIB": None}
 
@@ -100,28 +103,45 @@ def log_warning(msg):
     except OSError as e:
         log.warning(f"File log error: {e}")
 
-def load_calibration():
-    global _calib_date
+def read_date(path):
     try:
-        with open(CALIB_FILE) as f:
-            _calib_date = datetime.strptime(f.read().strip(), "%Y-%m-%d").date()
+        with open(path) as f:
+            return datetime.strptime(f.read().strip(), "%Y-%m-%d").date()
     except (OSError, ValueError):
-        _calib_date = None  # belum pernah tercatat = perlu kalibrasi
+        return None
 
-def save_calibration():
-    global _calib_date
-    today = datetime.now().date()
-    if _calib_date == today: return
-    _calib_date = today
-    log.info("Kalibrasi SOC 100% tercatat")
+def write_date(path, value):
     try:
-        with open(CALIB_FILE, "w") as f: f.write(f"{today}\n")
+        with open(path, "w") as f: f.write(f"{value or ''}\n")
     except OSError as e:
         log.warning(f"File kalibrasi error: {e}")
 
+def load_calibration():
+    global _calib_date, _calib_start
+    _calib_date = read_date(CALIB_FILE)  # None = belum tercatat, perlu kalibrasi
+    _calib_start = read_date(CALIB_START_FILE)
+
+def save_calibration():
+    global _calib_date, _calib_start
+    today = datetime.now().date()
+    if _calib_date == today: return
+    _calib_date, _calib_start = today, None
+    log.info("Kalibrasi SOC 100% tercatat")
+    write_date(CALIB_FILE, today)
+    write_date(CALIB_START_FILE, None)
+
+def start_calibration():
+    """Catat hari pertama percobaan; tersimpan di berkas agar tahan restart."""
+    global _calib_start
+    if _calib_start is None:
+        _calib_start = datetime.now().date()
+        write_date(CALIB_START_FILE, _calib_start)
+
 def calibration_due():
-    if _calib_date is None: return True
-    return not 0 <= (datetime.now().date() - _calib_date).days < CALIB_DAYS
+    today = datetime.now().date()
+    if _calib_date and 0 <= (today - _calib_date).days < CALIB_DAYS: return False
+    # Tiap minggu sejak hari pertama: 3 hari mencoba, 4 hari istirahat
+    return _calib_start is None or (today - _calib_start).days % 7 < CALIB_TRY_DAYS
 
 def write_log(rule_id, rule_name, detail_lines, action):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -223,6 +243,7 @@ def check_rules():
 
     # KALIBRASI BULANAN: tahan AC OFF sampai penuh; dilewati saat PLN padam
     if not is_malam and calibration_due() and grid is not None and not _grid_outage:
+        start_calibration()
         check_timer("A4", False, 600)
         if ac_is_on() and debounce_ok("A8"):
             _a8_date = datetime.now().date()
