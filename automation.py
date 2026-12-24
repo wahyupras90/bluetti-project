@@ -52,6 +52,7 @@ state = {
 }
 
 _updated = {}  # waktu terakhir tiap data diterima
+_mulai = None  # waktu evaluasi pertama
 
 _last_trigger = {f"A{i}": float("-inf") for i in ["1", "1b", "2", "3", "4s", "5", "6", "7", "8"]}
 _a6_triggered = False
@@ -60,6 +61,7 @@ _a2_lock = False
 _grid_outage = False
 _stale_logged = False
 _calib_date = None
+_a8_date = None       # tanggal A8 terakhir mematikan AC
 _timers = {"A2": None, "A4": None, "GRID": None, "CALIB": None}
 
 def now_sec(): return time.monotonic()  # tidak terpengaruh lompatan jam NTP
@@ -152,14 +154,28 @@ def trigger(rule_id, name, details, action, val):
 # EVALUASI RULE
 # ================================================================
 def check_rules():
-    global _a6_triggered, _a4s_date, _a2_lock, _grid_outage, _stale_logged
+    global _a6_triggered, _a4s_date, _a2_lock, _grid_outage, _stale_logged, _a8_date, _mulai
+    if _mulai is None: _mulai = now_sec()
     soc = state["soc"]
+
+    # Peringatan data basi dicatat lebih dulu, supaya tidak tertutup oleh A2
+    basi = not (is_fresh("soc") and is_fresh("ac_on"))
+    # Tenggang STALE_SEC sejak mulai, karena data pertama butuh waktu untuk masuk
+    if basi and not _stale_logged and not is_paused() and now_sec() - _mulai > STALE_SEC:
+        _stale_logged = True
+        log_warning(f"DATA BASI > {STALE_SEC // 60} menit — rule ditahan, cek Bluetooth/MQTT")
+    elif _stale_logged and not basi:
+        _stale_logged = False
+        log_warning("Data normal kembali")
 
     # 1. PROTEKSI ABSOLUT — tetap aktif saat pause, jam salah, atau status AC belum diketahui
     if check_timer("A2", soc is not None and soc <= 40, 30):
         if not ac_is_off() and debounce_ok("A2"):
             _a6_triggered = False; _a2_lock = True
-            trigger("A2", "BATT LOW", [f"SOC={soc:.0f}% stabil 30s"], "AC OFF", "OFF")
+            if _stale_logged:  # tetap dicoba, tanpa memenuhi log
+                send_ac("OFF"); _last_trigger["A2"] = now_sec()
+            else:
+                trigger("A2", "BATT LOW", [f"SOC={soc:.0f}% stabil 30s"], "AC OFF", "OFF")
         return
 
     if is_paused():
@@ -170,21 +186,16 @@ def check_rules():
         reset_timers()
         return
 
-    if not (is_fresh("soc") and is_fresh("ac_on")):
+    if basi:
         reset_timers()
-        if _updated and not _stale_logged:
-            _stale_logged = True
-            log_warning(f"DATA BASI > {STALE_SEC // 60} menit — rule ditahan, cek Bluetooth/MQTT")
         return
-    if _stale_logged:
-        _stale_logged = False
-        log_warning("Data normal kembali")
 
     grid = state["grid_v"] if is_fresh("grid_v") else None
     is_malam = is_time_range("15:30", "06:00")
 
     if soc >= A6_RESUME_SOC: _a2_lock = False
-    if check_timer("CALIB", soc >= 100, CALIB_HOLD_SEC): save_calibration()
+    # Mulai dihitung di 100%, lalu turun ke 99% masih dianggap penuh
+    if check_timer("CALIB", soc >= (100 if _timers["CALIB"] is None else 99), CALIB_HOLD_SEC): save_calibration()
 
     grid_stabil = check_timer("GRID", grid is not None and grid >= 200, GRID_STABIL_SEC)
     if grid is not None and grid < 150: _grid_outage = True
@@ -214,6 +225,7 @@ def check_rules():
     if not is_malam and calibration_due() and grid is not None and not _grid_outage:
         check_timer("A4", False, 600)
         if ac_is_on() and debounce_ok("A8"):
+            _a8_date = datetime.now().date()
             trigger("A8", "CALIBRATE", [f"SOC={soc:.0f}% → 100%"], "AC OFF", "OFF")
         return
 
@@ -247,7 +259,10 @@ def check_rules():
         if is_time_range("06:30", "11:30"):
             a3_cond = (soc >= 55)
         else:
-            a3_cond = soc > 80 and _a4s_date != datetime.now().date()
+            today = datetime.now().date()
+            # PLN padam saat AC ditahan A8: kembalikan AC selama masih di atas batas A4s
+            batas = 75 if _grid_outage and _a8_date == today else 80
+            a3_cond = soc > batas and _a4s_date != today
         if a3_cond:
             if ac_is_off() and debounce_ok("A3"):
                 trigger("A3", "DAY ON", [f"SOC={soc:.0f}%"], "AC ON", "ON")
