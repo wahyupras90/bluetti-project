@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 automation.py — Bluetti Elite 200 V2 Automation
-v3.1 - Smart Recovery Tiered, Exceptions Fixed, Stateless Guard
+v3.2 - A2 selalu aktif, deteksi data basi, kalibrasi SOC bulanan (A8)
 """
 
 import os
@@ -29,6 +29,14 @@ LAST_RULE_FILE = os.path.expanduser("~/bluetti_last_rule.txt")
 PAUSE_FLAG     = "/tmp/automation_paused"
 
 DEBOUNCE_SEC   = 120
+STALE_SEC      = 300   # data lebih tua dari ini dianggap basi
+GRID_STABIL_SEC = 30
+A6_RESUME_SOC  = 45    # setelah A2, A6 baru boleh ON lagi di SOC ini
+
+# Kalibrasi SOC (A8): AC ditahan OFF siang hari sampai baterai penuh
+CALIB_FILE     = os.path.expanduser("~/bluetti_last_calibration.txt")
+CALIB_DAYS     = 30
+CALIB_HOLD_SEC = 1800  # SOC harus bertahan 100% selama ini
 
 # ================================================================
 # LOGGING
@@ -43,15 +51,22 @@ state = {
     "soc": None, "pv": None, "ac_out": None, "grid_v": None, "ac_on": None,
 }
 
-_last_trigger = {f"A{i}": 0.0 for i in ["1", "1b", "2", "3", "4", "4s", "5", "6", "7"]}
-_a6_triggered = False
-_a4s_triggered = False
-_timers = {"A2": None, "A4": None, "A7": None}
+_updated = {}  # waktu terakhir tiap data diterima
 
-def now_sec(): return time.time()
+_last_trigger = {f"A{i}": float("-inf") for i in ["1", "1b", "2", "3", "4s", "5", "6", "7", "8"]}
+_a6_triggered = False
+_a4s_date = None      # tanggal A4s terakhir; A3 siang ditahan pada tanggal itu
+_a2_lock = False
+_grid_outage = False
+_stale_logged = False
+_calib_date = None
+_timers = {"A2": None, "A4": None, "GRID": None, "CALIB": None}
+
+def now_sec(): return time.monotonic()  # tidak terpengaruh lompatan jam NTP
 def ac_is_on(): return state["ac_on"] == "ON"
-def ac_is_off(): return state["ac_on"] != "ON"
+def ac_is_off(): return state["ac_on"] == "OFF"  # None = belum diketahui, bukan OFF
 def debounce_ok(rule): return (now_sec() - _last_trigger[rule]) > DEBOUNCE_SEC
+def is_fresh(key): return key in _updated and (now_sec() - _updated[key]) <= STALE_SEC
 def is_paused(): return os.path.exists(PAUSE_FLAG)
 
 def is_time_range(start_str, end_str):
@@ -70,6 +85,42 @@ def check_timer(rule, condition, duration_sec):
         _timers[rule] = None
     return False
 
+def reset_timers():
+    """Buang hitungan timer selain A2 (saat pause / data basi)."""
+    for rule in _timers:
+        if rule != "A2": _timers[rule] = None
+
+def log_warning(msg):
+    log.warning(msg)
+    try:
+        with open(LOG_FILE, "a") as f:
+            f.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] WARN {msg}\n\n")
+    except OSError as e:
+        log.warning(f"File log error: {e}")
+
+def load_calibration():
+    global _calib_date
+    try:
+        with open(CALIB_FILE) as f:
+            _calib_date = datetime.strptime(f.read().strip(), "%Y-%m-%d").date()
+    except (OSError, ValueError):
+        _calib_date = None  # belum pernah tercatat = perlu kalibrasi
+
+def save_calibration():
+    global _calib_date
+    today = datetime.now().date()
+    if _calib_date == today: return
+    _calib_date = today
+    log.info("Kalibrasi SOC 100% tercatat")
+    try:
+        with open(CALIB_FILE, "w") as f: f.write(f"{today}\n")
+    except OSError as e:
+        log.warning(f"File kalibrasi error: {e}")
+
+def calibration_due():
+    if _calib_date is None: return True
+    return not 0 <= (datetime.now().date() - _calib_date).days < CALIB_DAYS
+
 def write_log(rule_id, rule_name, detail_lines, action):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     header = f"[{ts}] {rule_id} {rule_name}"
@@ -86,8 +137,8 @@ def write_log(rule_id, rule_name, detail_lines, action):
 
 _client = None
 def send_ac(value):
-    global state
-    state["ac_on"] = value
+    # state["ac_on"] hanya berubah dari laporan perangkat, supaya perintah
+    # yang hilang diulang setelah debounce.
     if _client:
         _client.publish(TOPIC_CMD, value)
         log.info(f"  CMD → AC {value}")
@@ -101,42 +152,69 @@ def trigger(rule_id, name, details, action, val):
 # EVALUASI RULE
 # ================================================================
 def check_rules():
-    global _a6_triggered, _a4s_triggered
-    if is_paused(): return
+    global _a6_triggered, _a4s_date, _a2_lock, _grid_outage, _stale_logged
+    soc = state["soc"]
+
+    # 1. PROTEKSI ABSOLUT — tetap aktif saat pause, jam salah, atau status AC belum diketahui
+    if check_timer("A2", soc is not None and soc <= 40, 30):
+        if not ac_is_off() and debounce_ok("A2"):
+            _a6_triggered = False; _a2_lock = True
+            trigger("A2", "BATT LOW", [f"SOC={soc:.0f}% stabil 30s"], "AC OFF", "OFF")
+        return
+
+    if is_paused():
+        reset_timers()
+        return
     if datetime.now().year < 2026:
         log.warning("JAM TIDAK VALID — belum sync NTP, otomasi dibekukan")
+        reset_timers()
         return
-    soc, pv, ac_out, grid = state["soc"], state["pv"], state["ac_out"], state["grid_v"]
-    if soc is None: return
 
+    if not (is_fresh("soc") and is_fresh("ac_on")):
+        reset_timers()
+        if _updated and not _stale_logged:
+            _stale_logged = True
+            log_warning(f"DATA BASI > {STALE_SEC // 60} menit — rule ditahan, cek Bluetooth/MQTT")
+        return
+    if _stale_logged:
+        _stale_logged = False
+        log_warning("Data normal kembali")
+
+    grid = state["grid_v"] if is_fresh("grid_v") else None
     is_malam = is_time_range("15:30", "06:00")
 
-    # 1. PROTEKSI ABSOLUT
-    if check_timer("A2", soc <= 40, 30):
-        if ac_is_on() and debounce_ok("A2"):
-            _a6_triggered = False; trigger("A2", "BATT LOW", [f"SOC={soc:.0f}% stabil 30s"], "AC OFF", "OFF")
-        return
+    if soc >= A6_RESUME_SOC: _a2_lock = False
+    if check_timer("CALIB", soc >= 100, CALIB_HOLD_SEC): save_calibration()
+
+    grid_stabil = check_timer("GRID", grid is not None and grid >= 200, GRID_STABIL_SEC)
+    if grid is not None and grid < 150: _grid_outage = True
+    elif grid_stabil: _grid_outage = False
 
     # 2. FASE MALAM / OUTAGE
     if grid is not None and grid < 150 and is_malam and soc >= 41:
-        if ac_is_off() and debounce_ok("A6"):
+        if ac_is_off() and not _a2_lock and debounce_ok("A6"):
             _a6_triggered = True
             trigger("A6", "GRID DOWN", [f"GRID={grid:.0f}V", f"SOC={soc:.0f}%"], "AC ON", "ON")
         return
 
-    if check_timer("A7", grid is not None and grid >= 200 and is_malam and _a6_triggered, 30):
-        if debounce_ok("A7"):
-            _a6_triggered = False
-            if ac_is_on():
+    if grid_stabil and _a6_triggered:
+        if not is_malam or ac_is_off():
+            _a6_triggered = False  # sudah OFF, atau PLN pulih siang: rule siang yang berlaku
+        else:
+            if debounce_ok("A7"):
                 trigger("A7", "GRID UP", [f"GRID={grid:.0f}V stabil 30s"], "AC OFF", "OFF")
-            else:
-                log.info("A7: grid normal, flag reset (AC sudah OFF manual)")
-        return
+            return
 
     if is_malam and soc < 81:
-        grid_aman = (grid is not None and grid >= 200)
-        if ac_is_on() and debounce_ok("A5") and grid_aman:
+        if ac_is_on() and debounce_ok("A5") and grid_stabil:
             trigger("A5", "NIGHT OFF", [f"SOC={soc:.0f}% < 81%"], "AC OFF", "OFF")
+        return
+
+    # KALIBRASI BULANAN: tahan AC OFF sampai penuh; dilewati saat PLN padam
+    if not is_malam and calibration_due() and grid is not None and not _grid_outage:
+        check_timer("A4", False, 600)
+        if ac_is_on() and debounce_ok("A8"):
+            trigger("A8", "CALIBRATE", [f"SOC={soc:.0f}% → 100%"], "AC OFF", "OFF")
         return
 
     # 3. KICKSTART PAGI
@@ -155,7 +233,7 @@ def check_rules():
     if is_time_range("11:30", "15:30") and ac_is_on():
         if check_timer("A4", soc <= 75, 600):
             if debounce_ok("A4s"):
-                _a4s_triggered = True; trigger("A4s", "DAY OFF", [f"SOC={soc:.0f}% <= 75% selama 10m"], "AC OFF", "OFF")
+                _a4s_date = datetime.now().date(); trigger("A4s", "DAY OFF", [f"SOC={soc:.0f}% <= 75% selama 10m"], "AC OFF", "OFF")
             return
     else:
         check_timer("A4", False, 600)
@@ -164,12 +242,12 @@ def check_rules():
     if is_time_range("06:30", "15:30"):
         # Reset flags
         if soc >= 90:
-            _a4s_triggered = False
+            _a4s_date = None
         a3_cond = False
         if is_time_range("06:30", "11:30"):
             a3_cond = (soc >= 55)
         else:
-            a3_cond = ((soc > 65 and pv is not None and pv > 200) or (soc > 75)) and not _a4s_triggered
+            a3_cond = soc > 80 and _a4s_date != datetime.now().date()
         if a3_cond:
             if ac_is_off() and debounce_ok("A3"):
                 trigger("A3", "DAY ON", [f"SOC={soc:.0f}%"], "AC ON", "ON")
@@ -184,23 +262,32 @@ def on_connect(client, userdata, flags, rc):
         log.info(f"Connected & Subscribed to {DEVICE_NAME}")
 
 def on_message(client, userdata, msg):
+    # Hanya menyimpan data; rule dievaluasi berkala di main()
     try:
-        val = float(msg.payload.decode().strip())
-        if msg.topic == TOPIC_SOC: state["soc"] = val
-        elif msg.topic == TOPIC_PV: state["pv"] = val
-        elif msg.topic == TOPIC_AC_OUT: state["ac_out"] = val
-        elif msg.topic == TOPIC_GRID_V: state["grid_v"] = val
+        payload = msg.payload.decode().strip()
+        if msg.topic == TOPIC_AC_ON:
+            key, val = "ac_on", payload.upper()
+            if val not in ("ON", "OFF"): return
+        else:
+            key = {TOPIC_SOC: "soc", TOPIC_PV: "pv", TOPIC_AC_OUT: "ac_out", TOPIC_GRID_V: "grid_v"}.get(msg.topic)
+            val = float(payload)
     except ValueError:
-        if msg.topic == TOPIC_AC_ON: state["ac_on"] = msg.payload.decode().strip().upper()
-    check_rules()
+        return
+    if key is None: return
+    state[key] = val
+    _updated[key] = now_sec()
 
 def main():
     global _client
-    log.info("BLUETTI AUTOMATION v3.1 (Stateless Guard)")
+    log.info("BLUETTI AUTOMATION v3.2")
+    load_calibration()
     _client = mqtt.Client()
     _client.on_connect, _client.on_message = on_connect, on_message
     _client.connect(MQTT_BROKER, MQTT_PORT, 60)
-    _client.loop_forever()
+    _client.loop_start()
+    while True:
+        check_rules()
+        time.sleep(2)
 
 if __name__ == "__main__":
     main()
