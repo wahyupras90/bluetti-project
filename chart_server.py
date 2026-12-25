@@ -578,11 +578,11 @@ def get_chart(hours, label):
 # HTML
 # ================================================================
 HTML = r"""<!DOCTYPE html>
-<html lang="id">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Bluetti rumah</title>
+<title>Home Bluetti</title>
 <script src="/static/chart.min.js" defer></script>
 <script src="/static/hammer.min.js" defer></script>
 <script src="/static/zoom.min.js" defer></script>
@@ -626,7 +626,8 @@ table{width:100%;border-collapse:collapse;font-size:14px}th{font-weight:600;colo
 .seg{display:flex;gap:4px;background:var(--soft);padding:4px;border-radius:12px}.seg button{border:0;background:none;padding:4px 10px;min-height:40px;white-space:nowrap}.seg button[aria-pressed=true]{background:var(--card);box-shadow:0 1px 3px rgb(0 0 0/.25)}
 @media (prefers-color-scheme:dark){.seg button[aria-pressed=true]{background:#2d3d34}}
 .cv{position:relative;height:330px}.cv canvas{touch-action:pan-y!important}#cmsg{position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:var(--dim)}
-.leg{display:flex;flex-wrap:wrap;gap:2px 6px}.leg button{border:0;background:none;padding:4px 8px;font-size:14px}.leg button[aria-pressed=false]{opacity:.5;text-decoration:line-through}.leg i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:6px;background:currentColor}
+.hint{font-size:13px;color:var(--dim);text-align:center;margin-top:4px}@media (hover:hover){.hint{display:none}}
+.cv canvas{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}.leg{display:flex;flex-wrap:wrap;gap:2px 6px}.leg button{border:0;background:none;padding:4px 8px;font-size:14px}.leg button[aria-pressed=false]{opacity:.5;text-decoration:line-through}.leg i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:6px;background:currentColor}
 dl{display:grid;grid-template-columns:auto 1fr;gap:0}dt,dd{padding:7px 0;border-top:1px solid var(--line);margin:0}dt{color:var(--dim)}dd{font-weight:600;text-align:right;padding-left:12px}dl>:nth-child(-n+2){border-top:0}
 .note{font-size:14px;color:var(--dim);margin-top:10px}
 .ev{list-style:none;padding:0}.ev li{display:grid;grid-template-columns:92px 1fr;gap:8px;padding:8px 0;border-top:1px solid var(--line)}.ev li:first-child{border-top:0}.ev time{color:var(--dim);font-size:14px}.ev small{display:block;color:var(--dim)}
@@ -651,47 +652,49 @@ dialog{margin:auto;border:0;border-radius:14px;background:var(--card);color:var(
 <section id="warn" role="alert" hidden></section>
 <div class="col">
 <section id="s-now">
- <div class="top"><h1>Bluetti rumah</h1><small class="dim" id="upd">Menghubungi Pi…</small></div>
- <svg id="flow" viewBox="0 0 360 286" role="img" aria-label="Aliran listrik panel, PLN, baterai, dan beban">
-  <g id="g-pv"><path class="p" d="M44 84V106Q44 118 56 118H120"/><path class="f" d="M44 84V106Q44 118 56 118H120"/><circle class="n" cx="44" cy="54" r="29"/><path class="i" d="M31 65l4-21h18l4 21zM33 54.500h22M44 44v21"/><text class="l" x="82" y="46">Panel surya</text><text class="v" x="82" y="67" id="pv">--</text></g>
-  <g id="g-pln"><path class="p" d="M316 84V106Q316 118 304 118H240" stroke-dasharray="2 7"/><circle class="n" cx="316" cy="54" r="29"/><path class="i" d="M318 40l-9 15h7l-2 13 9-15h-7z"/><text class="l" x="278" y="46" text-anchor="end">PLN</text><text class="v" x="278" y="67" text-anchor="end" id="grid">--</text></g>
-  <g id="g-ac"><path class="p" d="M120 168H56Q44 168 44 180V202"/><path class="f" d="M120 168H56Q44 168 44 180V202"/><circle class="n" cx="44" cy="232" r="29"/><path class="i" d="M31 232l13-12 13 12M35 229v14h18v-14M41 243v-8h6v8"/><text class="l" x="82" y="228">Beban AC</text><text class="v" x="82" y="249" id="ac">--</text></g>
-  <g id="g-dc"><path class="p" d="M240 168H304Q316 168 316 180V202"/><path class="f" d="M240 168H304Q316 168 316 180V202"/><circle class="n" cx="316" cy="232" r="29"/><path class="i" d="M310 219v7M322 219v7M306 226h20v5a10 10 0 0 1-20 0zM316 241v6"/><text class="l" x="278" y="228" text-anchor="end">Beban DC</text><text class="v" x="278" y="249" text-anchor="end" id="dc">--</text></g>
+ <div class="top"><h1>Home Bluetti</h1><small class="dim" id="upd">Connecting to Pi…</small></div>
+ <svg id="flow" viewBox="0 0 360 286" role="img" aria-label="Power flow between solar, grid, battery and loads">
+  <g id="g-pv"><path class="p" d="M44 84V106Q44 118 56 118H120"/><path class="f" d="M44 84V106Q44 118 56 118H120"/><circle class="n" cx="44" cy="54" r="29"/><path class="i" d="M31 65l4-21h18l4 21zM33 54.500h22M44 44v21"/><text class="l" x="82" y="46">Solar</text><text class="v" x="82" y="67" id="pv">--</text></g>
+  <g id="g-pln"><path class="p" d="M316 84V106Q316 118 304 118H240" stroke-dasharray="2 7"/><circle class="n" cx="316" cy="54" r="29"/><path class="i" d="M318 40l-9 15h7l-2 13 9-15h-7z"/><text class="l" x="278" y="46" text-anchor="end">Grid</text><text class="v" x="278" y="67" text-anchor="end" id="grid">--</text></g>
+  <g id="g-ac"><path class="p" d="M120 168H56Q44 168 44 180V202"/><path class="f" d="M120 168H56Q44 168 44 180V202"/><circle class="n" cx="44" cy="232" r="29"/><path class="i" d="M31 232l13-12 13 12M35 229v14h18v-14M41 243v-8h6v8"/><text class="l" x="82" y="228">AC load</text><text class="v" x="82" y="249" id="ac">--</text></g>
+  <g id="g-dc"><path class="p" d="M240 168H304Q316 168 316 180V202"/><path class="f" d="M240 168H304Q316 168 316 180V202"/><circle class="n" cx="316" cy="232" r="29"/><path class="i" d="M310 219v7M322 219v7M306 226h20v5a10 10 0 0 1-20 0zM316 241v6"/><text class="l" x="278" y="228" text-anchor="end">DC load</text><text class="v" x="278" y="249" text-anchor="end" id="dc">--</text></g>
   <circle cx="180" cy="143" r="63" fill="#0f2a20" stroke="#2a4a3c" stroke-width="11"/>
   <circle id="ring" cx="180" cy="143" r="63" fill="none" stroke="#4fd08c" stroke-width="11" stroke-linecap="round" pathLength="100" stroke-dasharray="0 100" transform="rotate(-90 180 143)"/>
   <path id="tick" d="M180 71V89" stroke="#fff" stroke-width="3"/>
-  <text x="180" y="153" text-anchor="middle" style="font-size:40px;font-weight:700" id="soc">--</text><text class="l" x="180" y="174" text-anchor="middle">persen</text>
+  <text x="180" y="153" text-anchor="middle" style="font-size:40px;font-weight:700" id="soc">--</text><text class="l" x="180" y="174" text-anchor="middle">percent</text>
  </svg>
- <p id="state">Memuat data baterai…</p><small class="dim" id="state2"></small>
- <div class="act"><button id="b-ac" disabled>Memuat…</button><button id="b-auto" disabled>Memuat…</button></div>
+ <p id="state">Loading battery data…</p><small class="dim" id="state2"></small>
+ <div class="act"><button id="b-ac" disabled>Loading…</button><button id="b-auto" disabled>Loading…</button></div>
  <p id="actmsg" role="status" hidden style="margin-top:10px"></p>
 </section>
 <section id="s-num" class="num"></section>
-<section id="s-wx"><div class="wx" id="wx">Memuat cuaca…</div>
- <details><summary>Rincian matahari per jam</summary><table id="wt"></table></details></section>
+<section id="s-wx"><div class="wx" id="wx">Loading weather…</div>
+ <details><summary>Hourly solar forecast</summary><table id="wt"></table></details></section>
 </div>
 <div class="col">
-<section id="s-chart"><div class="head"><h2>Riwayat baterai dan daya</h2><div class="seg" id="perseg"><button data-h="1" aria-pressed="false">1 jam</button><button data-h="6" aria-pressed="false">6 jam</button><button data-h="24" aria-pressed="true">1 hari</button><button data-h="168" aria-pressed="false">7 hari</button><button data-h="720" aria-pressed="false">30 hari</button></div></div>
- <div class="cv"><canvas id="cv" role="img" aria-label="Grafik persen baterai, daya panel, dan beban"></canvas><div id="cmsg">Memuat grafik…</div></div>
- <div class="leg" id="leg"><button class="bat" data-i="0" aria-pressed="true"><i></i>Baterai</button><button class="sun" data-i="1" aria-pressed="true"><i></i>Panel</button><button class="load" data-i="2" aria-pressed="true"><i></i>Beban</button><button id="b-zoom" class="dim" hidden>Kembalikan zoom</button></div>
+<section id="s-chart"><div class="head"><h2>Battery and power history</h2><div class="seg" id="perseg"><button data-h="1" aria-pressed="false">1H</button><button data-h="6" aria-pressed="false">6H</button><button data-h="24" aria-pressed="true">1D</button><button data-h="168" aria-pressed="false">7D</button><button data-h="720" aria-pressed="false">30D</button></div></div>
+ <div class="cv"><canvas id="cv" role="img" aria-label="Chart of battery percent, solar power and load"></canvas><div id="cmsg">Loading chart…</div></div>
+ <p class="hint">Touch and slide to read values. Pinch to zoom.</p>
+ <div class="leg" id="leg"><button class="bat" data-i="0" aria-pressed="true"><i></i>Battery</button><button class="sun" data-i="1" aria-pressed="true"><i></i>Solar</button><button class="load" data-i="2" aria-pressed="true"><i></i>Load</button><button id="b-zoom" class="dim" hidden>Reset zoom</button></div>
  <p class="note" id="sum"></p></section>
 <div class="duo">
-<section id="s-ev"><h2>Kejadian otomasi</h2><ul class="ev" id="ev"></ul><details id="d-log"><summary>Log lengkap</summary><pre id="log"></pre></details></section>
-<section id="s-health"><h2 style="margin-bottom:6px">Kesehatan baterai</h2><dl id="health"></dl><p class="note" id="hnote"></p><details><summary>Riwayat pengukuran</summary><table id="ht"></table></details></section>
+<section id="s-ev"><h2>Automation events</h2><ul class="ev" id="ev"></ul><details id="d-log"><summary>Full log</summary><pre id="log"></pre></details></section>
+<section id="s-health"><h2 style="margin-bottom:6px">Battery health</h2><dl id="health"></dl><p class="note" id="hnote"></p><details><summary>Measurement history</summary><table id="ht"></table></details></section>
 </div>
-<section id="s-pi"><div class="head" style="flex-wrap:nowrap"><h2>Raspberry Pi dan sambungan</h2><button class="danger" id="b-reboot">Reboot Pi</button></div><dl id="sys"><dt>Membaca kondisi Pi…</dt><dd></dd></dl></section>
+<section id="s-pi"><div class="head" style="flex-wrap:nowrap"><h2>Raspberry Pi and connections</h2><button class="danger" id="b-reboot">Reboot Pi</button></div><dl id="sys"><dt>Reading Pi status…</dt><dd></dd></dl></section>
 </div>
 </main>
-<dialog id="dlg"><h2 id="dt"></h2><p id="dp"></p><div><button id="dn">Batal</button><button id="dy" class="main"></button></div></dialog>
+<dialog id="dlg"><h2 id="dt"></h2><p id="dp"></p><div><button id="dn">Cancel</button><button id="dy" class="main"></button></div></dialog>
 <script>
 const INIT=/*INIT*/null;
 const $=id=>document.getElementById(id),css=v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim();
-const nf=(v,d=0)=>v==null?'--':Number(v).toLocaleString('id-ID',{minimumFractionDigits:d,maximumFractionDigits:d});
+const nf=(v,d=0)=>v==null?'--':Number(v).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d});
 const W=v=>v==null?'--':nf(v)+' W',sg=(v,d=0)=>(v>0?'+':'')+nf(v,d);
-const dur=t=>t.replace(/[↑↓]/g,'').trim().replace(/(\d)([dhm])\b/g,(_,n,u)=>n+{d:' hari',h:' jam',m:' menit'}[u]);
-const CUACA={'☀️':['cerah','cerah'],'🌙':['malam cerah','malam'],'🌤️':['cerah berawan','sebagian'],'⛅':['berawan','awan'],'🌧️':['hujan','hujan'],'⛈️':['hujan petir','petir']};
+const dur=t=>t.replace(/[↑↓]/g,'').trim().replace(/(\d)([dhm])\b/g,(_,n,u)=>n+u);
+const CUACA={'☀️':['clear','cerah'],'🌙':['clear night','malam'],'🌤️':['partly cloudy','sebagian'],'⛅':['cloudy','awan'],'🌧️':['rain','hujan'],'⛈️':['thunderstorm','petir']};
 const cua=i=>CUACA[i]||['','awan'];
-const ATURAN={A2:'AC mati, baterai 40%',A3:'AC menyala, siang',A4s:'AC mati, simpan untuk malam',A5:'AC mati, malam',A6:'AC menyala, PLN padam',A7:'AC mati, PLN pulih',A8:'AC mati, kalibrasi',A1:'AC menyala, pagi',A1b:'AC menyala, pagi'};
+const ATURAN={A2:'AC off, battery at 40%',A3:'AC on, daytime',A4s:'AC off, saving for the night',A5:'AC off, night',A6:'AC on, grid outage',A7:'AC off, grid restored',A8:'AC off, calibrating',A1:'AC on, morning',A1b:'AC on, morning'};
+const info=t=>(t||'').replace('selama','for').replace('batas','limit').replace('stabil','stable for');
 let S=null,waitAc=null,chart=null,rules=[],hours=24,req=0;
 const el=(t,x,c)=>{const e=document.createElement(t);if(x!=null)e.textContent=x;if(c)e.className=c;return e;};
 function ask(t,p,y,danger){return new Promise(ok=>{$('dt').textContent=t;$('dp').textContent=p;$('dy').textContent=y;$('dy').className=danger?'danger':'main';const d=$('dlg');d.returnValue='';$('dy').onclick=()=>d.close('y');$('dn').onclick=()=>d.close('');d.onclose=()=>ok(d.returnValue==='y');d.showModal();});}
@@ -702,97 +705,113 @@ function rows(e,l){e.replaceChildren(...l.flatMap(([a,b,c])=>[el('dt',a),el('dd'
 function table(e,h,l){const r=(x,t)=>{const q=el('tr');q.append(...x.map(v=>el(t,v)));return q;};e.replaceChildren(r(h,'th'),...l.map(x=>r(x,'td')));}
 async function poll(){
  try{const r=await fetch('/api/status',{signal:AbortSignal.timeout(12000)});if(!r.ok)throw 0;S=await r.json();draw();}
- catch(e){$('upd').textContent='Pi tidak menjawab';warn('Pi tidak menjawab. Angka di bawah mungkin sudah lama. Halaman mencoba lagi sendiri.');}
+ catch(e){$('upd').textContent='Pi not responding';warn('The Pi is not responding. Values below may be out of date. Retrying automatically.');}
  setTimeout(poll,5000);}
 function draw(){
  const s=S,out=(s.ac_out||0)+(s.dc_out||0),net=Math.round((s.pv||0)-out),on=s.ac_on==='ON',known=on||s.ac_on==='OFF',mati=s.grid_v!=null&&s.grid_v<50;
- $('upd').textContent=s.time+', '+(s.fresh?'data baru':'data lama');
- warn(s.last_upd==='never'?'Pi baru menyala, menunggu data pertama dari Bluetti.':!s.fresh?'Data dari Bluetti berhenti masuk. Pi akan menyambungkan ulang dalam beberapa menit.':!s.auto_active?'Layanan otomasi mati. AC tidak diatur otomatis.':'');
+ $('upd').textContent=s.time+', '+(s.fresh?'live':'stale');
+ warn(s.last_upd==='never'?'The Pi just started. Waiting for the first data from Bluetti.':!s.fresh?'Bluetti stopped sending data. The Pi will reconnect within a few minutes.':!s.auto_active?'The automation service is down. AC is not being controlled.':'');
  $('soc').textContent=nf(s.soc);$('ring').setAttribute('stroke-dasharray',(s.soc||0)+' 100');$('ring').setAttribute('stroke',s.soc<=40?'#ff8f85':'#4fd08c');
  $('tick').hidden=s.batas==null;if(s.batas!=null)$('tick').setAttribute('transform',`rotate(${s.batas*3.6} 180 143)`);
  const fl=(id,w,act)=>{const g=$(id);g.classList.toggle('on',act);g.style.setProperty('--d',Math.max(.35,1.6-w/500)+'s');};
  fl('g-pv',s.pv||0,s.pv>0);fl('g-ac',s.ac_out||0,on&&s.ac_out>0);fl('g-dc',s.dc_out||0,s.dc_out>0);$('g-pln').setAttribute('class',mati?'off':s.grid_v!=null?'on':'');
- $('pv').textContent=W(s.pv);$('ac').textContent=on?W(s.ac_out):known?'Mati':'--';$('dc').textContent=s.dc_on==='ON'?W(s.dc_out):'Mati';$('grid').textContent=s.grid_v==null?'--':mati?'Padam':nf(s.grid_v)+' V';
+ $('pv').textContent=W(s.pv);$('ac').textContent=on?W(s.ac_out):known?'Off':'--';$('dc').textContent=s.dc_on==='ON'?W(s.dc_out):'Off';$('grid').textContent=s.grid_v==null?'--':mati?'Outage':nf(s.grid_v)+' V';
  const rem=s.time_rem&&s.time_rem!=='--'?dur(s.time_rem):'';
- $('state').textContent=net>10?'Mengisi '+W(net):net<-10?'Terpakai '+W(-net):'Baterai diam';
- $('state2').textContent=mati?'PLN padam, AC mati bila baterai turun ke 40%':s.batas==null?'':(on?'AC mati bila turun ke ':'Garis putih: AC ditahan mulai ')+s.batas+'%';
- if(waitAc){if(s.ac_on===waitAc.v){msg('AC sudah '+(on?'menyala.':'mati.'));waitAc=null;}else if(Date.now()>waitAc.t){msg('Bluetti belum mengikuti perintah. Coba lagi, atau cek sambungan Bluetti di bagian bawah.');waitAc=null;}}
- $('b-ac').disabled=!known||!!waitAc;$('b-ac').textContent=waitAc?'Mengirim…':on?'Matikan AC':'Nyalakan AC';$('b-ac').className=on?'':'main';
- $('b-auto').disabled=false;$('b-auto').textContent=s.auto_paused?'Lanjutkan otomasi':'Jeda otomasi';
+ $('state').textContent=net>10?'Charging '+W(net):net<-10?'Discharging '+W(-net):'Battery idle';
+ $('state2').textContent=mati?'Grid outage: AC turns off at 40%':s.batas==null?'':(on?'AC turns off at ':'White mark: AC is held below ')+s.batas+'%';
+ if(waitAc){if(s.ac_on===waitAc.v){msg('AC is now '+(on?'on.':'off.'));waitAc=null;}else if(Date.now()>waitAc.t){msg('Bluetti did not respond. Try again, or check the Bluetti connection below.');waitAc=null;}}
+ $('b-ac').disabled=!known||!!waitAc;$('b-ac').textContent=waitAc?'Sending…':on?'Turn AC off':'Turn AC on';$('b-ac').className=on?'':'main';
+ $('b-auto').disabled=false;$('b-auto').textContent=s.auto_paused?'Resume automation':'Pause automation';
  const irr=s.forecast_irr,eff=irr>20&&s.pv>0?Math.round(s.pv/(irr*.715)*100):null,tr=s.soc_trend;
- const N=[['Bersih',sg(net)+' W',net>10?'masuk ke baterai':net<-10?'keluar dari baterai':'seimbang',net>10?'bat':net<-10?'load':''],
-  ['Tren baterai',tr==null?'--':sg(tr,1)+'% /jam','rata-rata 1 jam terakhir',tr>0?'bat':''],
-  [net>10?'Penuh dalam':'Sisa waktu',rem||'--',rem?'menurut Bluetti':'baterai sedang diam'],
-  ['Beban total',W(out),'AC '+(on?W(s.ac_out):'mati')+', DC '+(s.dc_on==='ON'?W(s.dc_out):'mati'),'load'],
-  ['Panel hari ini',nf(s.pv_today,1)+' kWh',s.absorbed_pct==null?'':s.absorbed_pct+'% dari perkiraan','sun'],
-  ['Terpakai hari ini',nf(s.load_today,1)+' kWh','dari Bluetti','load'],
-  ['Kinerja panel',eff==null?'--':eff+'%',eff==null?'belum ada matahari':'dibanding prakiraan saat ini','sun'],
-  ['PLN',mati?'Padam':s.grid_v==null?'--':nf(s.grid_v,1)+' V',mati?'baterai mengambil alih':s.grid_v<198?'agak rendah':'normal',mati?'bad':''],
-  ['Otomasi',!s.auto_active?'Mati':s.auto_paused?'Dijeda':'Berjalan',s.auto_paused?'hanya batas 40% bekerja':'mengatur AC sendiri',!s.auto_active||s.auto_paused?'bad':'bat'],
-  ['Batas AC sekarang',s.batas==null?'--':s.batas+'%','mengikuti sisa matahari']];
+ const N=[['Net',sg(net)+' W',net>10?'into battery':net<-10?'out of battery':'balanced',net>10?'bat':net<-10?'load':''],
+  ['Battery trend',tr==null?'--':sg(tr,1)+'%/h','average over the last hour',tr>0?'bat':''],
+  [net>10?'Full in':'Time left',rem||'--',rem?'estimated by Bluetti':'battery is idle'],
+  ['Total load',W(out),'AC '+(on?W(s.ac_out):'off')+', DC '+(s.dc_on==='ON'?W(s.dc_out):'off'),'load'],
+  ['Solar today',nf(s.pv_today,1)+' kWh',s.absorbed_pct==null?'':s.absorbed_pct+'% of forecast','sun'],
+  ['Used today',nf(s.load_today,1)+' kWh','from Bluetti','load'],
+  ['Solar efficiency',eff==null?'--':eff+'%',eff==null?'no sun yet':'versus forecast right now','sun'],
+  ['Grid',mati?'Outage':s.grid_v==null?'--':nf(s.grid_v,1)+' V',mati?'running on battery':s.grid_v<198?'slightly low':'normal',mati?'bad':''],
+  ['Automation',!s.auto_active?'Down':s.auto_paused?'Paused':'Running',s.auto_paused?'only the 40% cutoff works':'controls AC by itself',!s.auto_active||s.auto_paused?'bad':'bat'],
+  ['AC limit now',s.batas==null?'--':s.batas+'%','follows the remaining sun']];
  $('s-num').replaceChildren(...N.map(([a,b,c,k])=>{const d=el('div');d.append(el('span',a),el('b',b,k),el('small',c));return d;}));
  wx();health();events();
- const l=$('log'),b=l.scrollHeight-l.scrollTop-l.clientHeight<30;l.textContent=(s.log||[]).join('\n')||'Log masih kosong.';if(b)l.scrollTop=l.scrollHeight;
+ const l=$('log'),b=l.scrollHeight-l.scrollTop-l.clientHeight<30;l.textContent=(s.log||[]).join('\n')||'The log is empty.';if(b)l.scrollTop=l.scrollHeight;
 }
 function wx(){
- const w=S.weather;if(!w){$('wx').textContent='Prakiraan cuaca belum bisa diambil. Dicoba lagi otomatis.';return;}
+ const w=S.weather;if(!w){$('wx').textContent='Forecast unavailable. Retrying automatically.';return;}
  const now=new Date().getHours(),day=a=>(a||[]).filter(x=>x.h>=6&&x.h<=17);
  const card=(nm,d,hrs,t,l)=>{const c=el('div');const [nmC,ic]=cua(d.icon);c.append(el('h3',nm));const r=el('div',null,'t');r.innerHTML=`<svg viewBox="0 0 40 40" aria-hidden="true"><use href="#w-${ic}"/></svg>`;const q=el('div');q.append(el('b',nf(d.temp,1)+'°C'),el('small',nmC,'dim'));r.append(q);c.append(r,...l.map(x=>el('p',x)));
   const g=el('div',null,'hrs');g.append(...hrs.map(x=>{const i=el('i');i.style.height=Math.min(100,x.irr/10)+'%';if(t&&x.h<now)i.className='past';return i;}));const f=el('div',null,'hl');f.append(el('span','06'),el('span','12'),el('span','17'));c.append(g,f);return c;};
  const t=w.today,m=w.tomorrow,ht=day(w.irr_today),hm=day(w.irr_tomorrow);
- $('wx').replaceChildren(card('Hari ini',t,ht,true,['Perkiraan '+nf(t.pv_est,1)+' kWh',t.rem_kwh>0?'Sisa '+nf(t.rem_kwh,1)+' kWh':'Masuk '+nf(S.pv_today,1)+' kWh','Sinar '+nf(t.irr_now)+' W/m²']),
-  card('Besok',m,hm,false,['Perkiraan '+nf(m.pv_est,1)+' kWh',m.irr_trend==='↑'?'Lebih cerah dari hari ini':m.irr_trend==='↓'?'Lebih redup dari hari ini':'Mirip hari ini','Sinar rata-rata '+nf(m.avg_irr)+' W/m²']));
+ $('wx').replaceChildren(card('Today',t,ht,true,['Forecast '+nf(t.pv_est,1)+' kWh',t.rem_kwh>0?nf(t.rem_kwh,1)+' kWh still to come':'Received '+nf(S.pv_today,1)+' kWh','Sunlight '+nf(t.irr_now)+' W/m²']),
+  card('Tomorrow',m,hm,false,['Forecast '+nf(m.pv_est,1)+' kWh',m.irr_trend==='↑'?'Brighter than today':m.irr_trend==='↓'?'Dimmer than today':'Similar to today','Average '+nf(m.avg_irr)+' W/m²']));
  const k=x=>x?nf(x.irr*.715/1000,2)+' kWh, '+cua(x.icon)[0]:'--';
- table($('wt'),['Jam','Hari ini','Besok'],ht.map((x,i)=>[String(x.h).padStart(2,'0')+':00',k(x),k(hm[i])]));
+ table($('wt'),['Hour','Today','Tomorrow'],ht.map((x,i)=>[String(x.h).padStart(2,'0')+':00',k(x),k(hm[i])]));
 }
 const tgl=d=>d.slice(8,10)+'/'+d.slice(5,7);
 function health(){
  const g=S.degradation,c=S.calibration_days,L=[];
- if(g){const n=g.deg_pct;L.push(['Kapasitas terukur',nf(g.last_wh)+' Wh'],['Dibanding baru (2.048 Wh)',nf(g.last_wh/20.48)+'%'],['Pengukuran pertama',nf(g.baseline)+' Wh'],['Perubahan sejak itu',(n>0?'turun ':'naik ')+nf(Math.abs(n),1)+'%'],['Tanggal ukur',g.last_date.slice(0,10).split('-').reverse().join('-')],['Beban saat diukur',W(g.avg_load_w)],['Jumlah pengukuran',nf(g.count)]);
-  table($('ht'),['Tanggal','Baterai','Kapasitas'],(g.recent||[]).map(x=>[tgl(x.date),nf(x.a)+' ke '+nf(x.b)+'%',nf(x.wh)+' Wh']));}
- L.push(['Terakhir penuh',c==null?'belum tercatat':c===0?'hari ini':c+' hari lalu'],['Kalibrasi berikutnya',c==null||c>=7?'menunggu siang':c===6?'besok':(7-c)+' hari lagi']);
+ if(g){const n=g.deg_pct;L.push(['Measured capacity',nf(g.last_wh)+' Wh'],['Versus new (2,048 Wh)',nf(g.last_wh/20.48)+'%'],['First measurement',nf(g.baseline)+' Wh'],['Change since then',(n>0?'down ':'up ')+nf(Math.abs(n),1)+'%'],['Measured on',g.last_date.slice(0,10).split('-').reverse().join('-')],['Load when measured',W(g.avg_load_w)],['Measurements',nf(g.count)]);
+  table($('ht'),['Date','Battery','Capacity'],(g.recent||[]).map(x=>[tgl(x.date),nf(x.a)+' to '+nf(x.b)+'%',nf(x.wh)+' Wh']));}
+ L.push(['Last full charge',c==null?'not recorded':c===0?'today':c===1?'yesterday':c+' days ago'],['Next calibration',c==null||c>=7?'next daytime':c===6?'tomorrow':'in '+(7-c)+' days']);
  rows($('health'),L);
- $('hnote').textContent=(c>=4?'Sudah '+c+' hari tidak penuh, angka persen bisa terbaca lebih tinggi dari isi sebenarnya. ':'')+'Ketelitian ukuran sekitar 8%, jadi beda kecil belum berarti baterai menurun.';
+ $('hnote').textContent=(c>=4?'Not fully charged for '+c+' days, so the percentage may read higher than the real charge. ':'')+'Measurements are accurate to about 8%, so small changes do not mean the battery is wearing out.';
 }
 function events(){
- const E=(S.events||[]).map(e=>{const l=el('li'),d=el('div',ATURAN[e.rule]||e.label);d.append(el('small',e.rule+(e.info?', '+e.info:'')));l.append(el('time',tgl(e.ts)+' '+e.time),d);return l;});
- $('ev').replaceChildren(...(E.length?E:[el('li','Belum ada kejadian dalam 3 hari terakhir.')]));
+ const E=(S.events||[]).map(e=>{const l=el('li'),d=el('div',ATURAN[e.rule]||e.label);d.append(el('small',e.rule+(e.info?', '+info(e.info):'')));l.append(el('time',tgl(e.ts)+' '+e.time),d);return l;});
+ $('ev').replaceChildren(...(E.length?E:[el('li','No events in the last 3 days.')]));
 }
 $('b-ac').onclick=async()=>{const v=S.ac_on==='ON'?'OFF':'ON';
- if(!await ask(v==='ON'?'Nyalakan AC?':'Matikan AC?',v==='ON'?'Beban rumah akan memakai baterai.':'Beban yang memakai baterai akan terputus dari Bluetti.',v==='ON'?'Nyalakan':'Matikan',v==='OFF'))return;
- try{await post('/api/action',{type:'ac',value:v});waitAc={v,t:Date.now()+20000};msg('Perintah dikirim, menunggu Bluetti…');draw();}catch(e){msg('Perintah gagal dikirim ke Pi.');}};
+ if(!await ask(v==='ON'?'Turn AC on?':'Turn AC off?',v==='ON'?'The house will run on the battery.':'Loads running on the battery will be disconnected from Bluetti.',v==='ON'?'Turn on':'Turn off',v==='OFF'))return;
+ try{await post('/api/action',{type:'ac',value:v});waitAc={v,t:Date.now()+20000};msg('Command sent, waiting for Bluetti…');draw();}catch(e){msg('Could not send the command to the Pi.');}};
 $('b-auto').onclick=async()=>{const p=S.auto_paused;
- if(!await ask(p?'Lanjutkan otomasi?':'Jeda otomasi?',p?'AC kembali diatur otomatis.':'AC tidak menyala sendiri saat PLN padam. Batas aman 40% tetap bekerja.',p?'Lanjutkan':'Jeda',!p))return;
- try{await post('/api/action',{type:p?'resume':'pause'});S.auto_paused=!p;msg('');draw();}catch(e){msg('Perintah gagal dikirim ke Pi.');}};
-$('b-reboot').onclick=async()=>{if(!await ask('Reboot Pi?','Otomasi dan halaman ini berhenti sekitar 1 menit.','Reboot',true))return;
- try{await post('/api/reboot');warn('Pi sedang reboot. Halaman tersambung lagi sendiri.');}catch(e){warn('Perintah reboot gagal dikirim.');}};
+ if(!await ask(p?'Resume automation?':'Pause automation?',p?'AC will be controlled automatically again.':'AC will not turn on by itself during a grid outage. The 40% cutoff keeps working.',p?'Resume':'Pause',!p))return;
+ try{await post('/api/action',{type:p?'resume':'pause'});S.auto_paused=!p;msg('');draw();}catch(e){msg('Could not send the command to the Pi.');}};
+$('b-reboot').onclick=async()=>{if(!await ask('Reboot Pi?','Automation and this page will stop for about 1 minute.','Reboot',true))return;
+ try{await post('/api/reboot');warn('The Pi is rebooting. This page will reconnect by itself.');}catch(e){warn('Could not send the reboot command.');}};
 async function sys(){if(document.hidden)return;try{const d=await(await fetch('/api/system')).json();
- rows($('sys'),[['Bluetti (Bluetooth)',S&&S.bt_active?'tersambung '+dur(S.bt_uptime):'terputus',S&&!S.bt_active?'bad':''],['Penerima data (MQTT)',S&&S.mqtt_ok?'tersambung':'terputus',S&&!S.mqtt_ok?'bad':''],['Data terakhir',S?S.last_upd.replace('s ago',' detik lalu').replace('m ago',' menit lalu'):'--'],['CPU',nf(d.cpu)+'%'],['Suhu',nf(d.temp,1)+'°C',d.temp>70?'bad':''],['Memori',`${d.ram_used} dari ${d.ram_total} MB`],['Kartu SD',`${nf(d.disk_used,1)} dari ${nf(d.disk_total,1)} GB`],['Pi menyala',dur(d.uptime)]]);}
- catch(e){rows($('sys'),[['Kondisi Pi gagal dibaca, dicoba lagi','']]);}}
+ rows($('sys'),[['Bluetti (Bluetooth)',S&&S.bt_active?'connected '+dur(S.bt_uptime):'disconnected',S&&!S.bt_active?'bad':''],['Data broker (MQTT)',S&&S.mqtt_ok?'connected':'disconnected',S&&!S.mqtt_ok?'bad':''],['Last data',S?S.last_upd:'--'],['CPU',nf(d.cpu)+'%'],['Temperature',nf(d.temp,1)+'°C',d.temp>70?'bad':''],['Memory',`${d.ram_used} of ${d.ram_total} MB`],['SD card',`${nf(d.disk_used,1)} of ${nf(d.disk_total,1)} GB`],['Pi uptime',dur(d.uptime)]]);}
+ catch(e){rows($('sys'),[['Could not read Pi status, retrying','']]);}}
 $('d-log').ontoggle=()=>{$('log').scrollTop=1e9;};
 const marks={id:'marks',afterDatasetsDraw(c){const a=c.chartArea,x=c.scales.x,k=c.ctx;k.save();k.strokeStyle=k.fillStyle=css('--dim');k.font='11px system-ui';k.textAlign='center';let last=-99;
- for(const r of rules){if(r.i<x.min||r.i>x.max)continue;const p=x.getPixelForValue(r.i);k.globalAlpha=.45;k.setLineDash([3,3]);k.beginPath();k.moveTo(p,a.top);k.lineTo(p,a.bottom);k.stroke();if(p-last>24){k.globalAlpha=1;k.fillText(r.rule,p,a.top-5);last=p;}}k.restore();}};
+ for(const r of rules){if(r.i<x.min||r.i>x.max)continue;const p=x.getPixelForValue(r.i);k.globalAlpha=.45;k.setLineDash([3,3]);k.beginPath();k.moveTo(p,a.top);k.lineTo(p,a.bottom);k.stroke();if(p-last>24){k.globalAlpha=1;k.fillText(r.rule,p,a.top-5);last=p;}}k.restore();
+ const t=c.tooltip&&c.tooltip.getActiveElements()[0];if(t){k.save();k.strokeStyle=css('--ink');k.globalAlpha=.7;k.lineWidth=1.5;k.beginPath();k.moveTo(t.element.x,a.top);k.lineTo(t.element.x,a.bottom);k.stroke();k.restore();}}};
+// Sentuh: geser satu jari = baca angka. Saat di-zoom: geser = pindah, tahan dulu = baca angka.
+let scrub=false,hold=null,tx=0,ty=0;
+const zoomed=()=>!$('b-zoom').hidden;
+function readAt(px){const c=chart;if(!c)return;const x=c.scales.x,i=Math.max(x.min,Math.min(x.max,Math.round(x.getValueForPixel(px-$('cv').getBoundingClientRect().left))));
+ const act=c.data.datasets.map((_,k)=>k).filter(k=>c.isDatasetVisible(k)).map(k=>({datasetIndex:k,index:i}));c.setActiveElements(act);c.tooltip.setActiveElements(act,{x:x.getPixelForValue(i),y:0});c.update('none');}
+function readOff(){scrub=false;clearTimeout(hold);if(chart&&chart.tooltip.getActiveElements().length){chart.setActiveElements([]);chart.tooltip.setActiveElements([],{x:0,y:0});chart.update('none');}}
+$('cv').addEventListener('touchstart',e=>{clearTimeout(hold);if(e.touches.length>1){readOff();return;}
+ tx=e.touches[0].clientX;ty=e.touches[0].clientY;scrub=false;hold=setTimeout(()=>{scrub=true;readAt(tx);},zoomed()?350:120);},{passive:true});
+$('cv').addEventListener('touchmove',e=>{if(e.touches.length>1)return;const t=e.touches[0],dx=Math.abs(t.clientX-tx),dy=Math.abs(t.clientY-ty);
+ if(!scrub){if(dx<6&&dy<6)return;clearTimeout(hold);if(zoomed()){if(dx>=dy){if(e.cancelable)e.preventDefault();chart.pan({x:t.clientX-tx},undefined,'none');tx=t.clientX;ty=t.clientY;}return;}if(dy>dx)return;scrub=true;}
+ if(e.cancelable)e.preventDefault();readAt(t.clientX);},{passive:false});
+for(const n of['touchend','touchcancel'])$('cv').addEventListener(n,()=>{clearTimeout(hold);scrub=false;});
+document.addEventListener('touchstart',e=>{if(e.target!==$('cv'))readOff();},{passive:true});
+$('cv').addEventListener('contextmenu',e=>e.preventDefault());
 async function load(){
- const id=++req,m=$('cmsg');if(!chart){m.hidden=false;m.textContent='Memuat grafik…';}
+ const id=++req,m=$('cmsg');if(!chart){m.hidden=false;m.textContent='Loading chart…';}
  try{const r=await fetch('/api/chart?hours='+hours,{signal:AbortSignal.timeout(30000)});const d=await r.json();if(id!==req)return;
-  if(!d.labels.length){if(chart){chart.destroy();chart=null;}m.hidden=false;m.textContent='Belum ada data di rentang ini. Pencatat menulis tiap menit.';$('sum').textContent='';return;}
+  if(!d.labels.length){if(chart){chart.destroy();chart=null;}m.hidden=false;m.textContent='No data in this range yet. The logger writes every minute.';$('sum').textContent='';return;}
   m.hidden=true;rules=hours<=24?d.rules:[];build(d);const q=d.summary;
-  $('sum').textContent=`Panel ${nf(q.pv,1)} kWh, terpakai ${nf(q.load,1)} kWh. `+(q.diff>=0?`Selisih ${nf(q.diff,1)} kWh tersimpan di baterai atau hilang sebagai rugi alat.`:`Kekurangan ${nf(-q.diff,1)} kWh diambil dari baterai.`);
- }catch(e){if(id===req){m.hidden=!!chart;m.textContent='Grafik gagal dimuat. Pilih rentang lagi untuk mencoba ulang.';}}}
+  $('sum').textContent=`Solar ${nf(q.pv,1)} kWh, used ${nf(q.load,1)} kWh. `+(q.diff>=0?`The other ${nf(q.diff,1)} kWh was stored or lost in conversion.`:`The missing ${nf(-q.diff,1)} kWh came from the battery.`);
+ }catch(e){if(id===req){m.hidden=!!chart;m.textContent='Could not load the chart. Pick a range to try again.';}}}
 function build(d){
+ Chart.Tooltip.positioners.atas=function(it,p){return it.length?{x:it[0].element.x,y:this.chart.chartArea.top}:false;};
  const vis=[...$('leg').querySelectorAll('[data-i]')].map(b=>b.getAttribute('aria-pressed')==='true');if(chart)chart.destroy();$('b-zoom').hidden=true;
  const ds=(l,v,c,y,i)=>({label:l,data:v,borderColor:css(c),backgroundColor:css(c)+'2b',fill:i<2,borderWidth:2,pointRadius:0,tension:.15,yAxisID:y,hidden:!vis[i]}),tk={color:css('--dim'),font:{size:12}},gr={color:css('--line')};
- chart=new Chart($('cv'),{type:'line',plugins:[marks],data:{labels:d.labels,datasets:[ds('Baterai',d.soc,'--bat','p',0),ds('Panel',d.pv,'--sun','w',1),ds('Beban',d.ac_out,'--load','w',2)]},
-  options:{animation:false,responsive:true,maintainAspectRatio:false,layout:{padding:{top:16}},interaction:{mode:'index',intersect:false},
-  plugins:{legend:{display:false},tooltip:{callbacks:{label:i=>` ${i.dataset.label}: ${nf(i.raw)}${i.datasetIndex?' W':'%'}`,afterBody:i=>rules.filter(r=>Math.abs(r.i-i[0].dataIndex)<=1).map(r=>r.time+' '+(ATURAN[r.rule]||r.label))}},
-   zoom:{pan:{enabled:true,mode:'x',threshold:15},limits:{x:{minRange:10}},zoom:{wheel:{enabled:true,speed:.08,modifierKey:'ctrl'},pinch:{enabled:true},mode:'x',onZoom:()=>{$('b-zoom').hidden=false;}}}},
+ chart=new Chart($('cv'),{type:'line',plugins:[marks],data:{labels:d.labels,datasets:[ds('Battery',d.soc,'--bat','p',0),ds('Solar',d.pv,'--sun','w',1),ds('Load',d.ac_out,'--load','w',2)]},
+  options:{animation:false,events:['mousemove','mouseout'],responsive:true,maintainAspectRatio:false,layout:{padding:{top:16}},interaction:{mode:'index',intersect:false},
+  plugins:{legend:{display:false},tooltip:{position:'atas',caretSize:0,callbacks:{label:i=>` ${i.dataset.label}: ${nf(i.raw)}${i.datasetIndex?' W':'%'}`,afterBody:i=>rules.filter(r=>Math.abs(r.i-i[0].dataIndex)<=1).map(r=>r.time+' '+(ATURAN[r.rule]||r.label))}},
+   zoom:{pan:{enabled:matchMedia('(hover:hover)').matches,mode:'x',threshold:15},limits:{x:{minRange:10}},zoom:{wheel:{enabled:true,speed:.08,modifierKey:'ctrl'},pinch:{enabled:true},mode:'x',onZoom:()=>{$('b-zoom').hidden=false;}}}},
   scales:{x:{ticks:{...tk,maxTicksLimit:innerWidth<600?5:8,maxRotation:0},grid:{display:false}},w:{stack:'s',stackWeight:3,min:0,suggestedMax:100,ticks:{...tk,maxTicksLimit:5,callback:v=>nf(v)+' W'},grid:gr},p:{stack:'s',stackWeight:2,min:0,max:100,offset:true,ticks:{...tk,stepSize:50,callback:v=>v+'%'},grid:gr}}}});}
 $('perseg').onclick=e=>{const b=e.target.closest('button');if(!b)return;hours=+b.dataset.h;$('perseg').querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));load();};
 $('leg').onclick=e=>{const b=e.target.closest('[data-i]');if(!b)return;const v=b.getAttribute('aria-pressed')!=='true';b.setAttribute('aria-pressed',v);if(chart)chart.setDatasetVisibility(+b.dataset.i,v),chart.update();};
-$('b-zoom').onclick=()=>{chart.resetZoom();$('b-zoom').hidden=true;};
+$('b-zoom').onclick=()=>{chart.resetZoom();$('b-zoom').hidden=true;readOff();};
 matchMedia('(prefers-color-scheme:dark)').addEventListener('change',load);
 if(INIT){S=INIT;draw();setTimeout(poll,3000);}else poll();
-sys();setInterval(sys,10000);addEventListener('DOMContentLoaded',load);setInterval(()=>{if(!document.hidden&&$('b-zoom').hidden)load();},300000);
+sys();setInterval(sys,10000);addEventListener('DOMContentLoaded',load);setInterval(()=>{if(!document.hidden&&!zoomed()&&!(chart&&chart.tooltip.getActiveElements().length))load();},300000);
 </script>
 </body>
 </html>
