@@ -5,7 +5,7 @@ Port    : 8080
 Service : chart.service
 """
 
-import bisect, os, csv, json, re, subprocess, threading, urllib.request
+import bisect, gzip, os, csv, json, re, subprocess, threading, urllib.request
 from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import paho.mqtt.client as mqtt
@@ -153,7 +153,16 @@ def mqtt_thread():
 # ================================================================
 # HELPERS
 # ================================================================
+_svc_cache = {}
+
 def service_info(name):
+    import time as _time
+    c = _svc_cache.get(name)
+    if not c or _time.time() - c[0] > 10:
+        c = _svc_cache[name] = (_time.time(), _service_info(name))
+    return c[1]
+
+def _service_info(name):
     try:
         r = subprocess.run(["systemctl","is-active",name],capture_output=True,text=True,timeout=3)
         active = r.stdout.strip() == "active"
@@ -173,16 +182,30 @@ def service_info(name):
         return active, uptime
     except: return False, ""
 
-_pv_cache = {"ts": 0, "val": None}
+_today_cache = {"ts": 0, "val": {}}
 
-def get_pv_today():
-    """kWh panel hari ini, dihitung ulang paling sering tiap 60 detik."""
+def get_today():
+    """Ringkasan hari ini (kWh panel, kWh terpakai, tren SOC per jam), dihitung paling sering tiap 60 detik."""
     import time as _time
-    if _time.time() - _pv_cache["ts"] > 60:
-        midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-        _pv_cache["val"] = sum(r["pv"] or 0 for r in read_rows(midnight)) / 60 / 1000
-        _pv_cache["ts"] = _time.time()
-    return _pv_cache["val"]
+    if _time.time() - _today_cache["ts"] > 60:
+        now  = datetime.now()
+        hour = (now - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        rows  = read_rows(min(midnight, now - timedelta(hours=1)))
+        today = [r for r in rows if r["ts"] >= midnight.strftime("%Y-%m-%d")]
+        last  = [r for r in rows if r["ts"] >= hour and r["soc"] is not None]
+        trend = None
+        if len(last) > 1:
+            t = [datetime.strptime(r["ts"], "%Y-%m-%d %H:%M:%S") for r in (last[0], last[-1])]
+            jam = (t[1] - t[0]).total_seconds() / 3600
+            if jam >= 0.25: trend = round((last[-1]["soc"] - last[0]["soc"]) / jam, 1)
+        _today_cache["val"] = {
+            "pv":   sum(r["pv"] or 0 for r in today) / 60 / 1000,
+            "load": sum(r["ac_out"] for r in today) / 60 / 1000,
+            "trend": trend,
+        }
+        _today_cache["ts"] = _time.time()
+    return _today_cache["val"]
 
 def read_batas():
     """Batas SOC yang sedang dipakai automation.py; None bila berkas belum ada."""
@@ -228,9 +251,9 @@ def get_status():
             time_rem = f"{ts} ↓"; time_rem_dir = -1
 
     # Absorbed PV hari ini dari CSV
-    absorbed_pct = None; pv_today = None
+    absorbed_pct = None; pv_today = None; today = {}
     try:
-        pv_today = get_pv_today()
+        today = get_today(); pv_today = today["pv"]
         w = get_weather()
         if w and w.get("today",{}).get("pv_est"):
             pv_est_total = w["today"]["pv_est"]
@@ -266,6 +289,9 @@ def get_status():
         "weather": get_weather(),
         "absorbed_pct": absorbed_pct,
         "pv_today": round(pv_today, 2) if pv_today is not None else None,
+        "load_today": round(today["load"], 2) if today else None,
+        "soc_trend": today.get("trend"),
+        "events": load_rules(72)[-8:][::-1],
         "calibration_days": calibration_days(),
         "batas": read_batas(),
         "degradation": load_degradation(),
@@ -279,10 +305,18 @@ _weather_cache = {"data": None, "ts": 0}
 WEATHER_CACHE_SEC = 900
 
 def get_weather():
+    """Prakiraan terakhir dari cache; diperbarui weather_thread()."""
+    return _weather_cache["data"]
+
+def weather_thread():
+    import time as _time
+    while True:
+        ok = fetch_weather()
+        _time.sleep(WEATHER_CACHE_SEC if ok else 60)
+
+def fetch_weather():
     import time as _time
     now = _time.time()
-    if _weather_cache["data"] and (now - _weather_cache["ts"]) < WEATHER_CACHE_SEC:
-        return _weather_cache["data"]
     try:
         url = (f"https://api.open-meteo.com/v1/forecast"
                f"?latitude={LAT}&longitude={LON}"
@@ -452,6 +486,8 @@ def load_rules(hours):
     try:
         with open(LOG_FILE) as f:
             for line in f:
+                if events and "info" not in events[-1] and line.startswith("  "):
+                    events[-1]["info"] = line.strip()
                 m = pat.match(line.rstrip())
                 if not m: continue
                 ts_str, rule_id, name = m.groups()
@@ -500,6 +536,7 @@ def load_degradation():
             "health_pct": latest.get("health_pct"),
             "avg_load_w": latest.get("avg_load_w"),
             "count":     len(history),
+            "recent": [{"date": h["timestamp"][:10], "a": h["soc_start"], "b": h["soc_end"], "wh": h["cap_eff_wh"]} for h in history[-8:][::-1]],
         }
     except:
         return None
@@ -545,233 +582,217 @@ HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
 <title>Bluetti rumah</title>
 <script src="/static/chart.min.js" defer></script>
 <script src="/static/hammer.min.js" defer></script>
 <script src="/static/zoom.min.js" defer></script>
 <style>
-/* Warna = arti: kuning matahari, hijau baterai, biru beban rumah. Merah hanya untuk masalah. */
-:root{color-scheme:light dark;
- --bg:#f3f4f1;--card:#fff;--line:#dcdfd8;--ink:#1c211d;--dim:#5c665e;
- --sun:#a86400;--bat:#1f7a4d;--load:#2b62a8;--bad:#b3261e;--track:#e4e7e0;--btn:#1f7a4d;--btnink:#fff}
-@media (prefers-color-scheme:dark){:root{
- --bg:#121512;--card:#1b1f1b;--line:#303630;--ink:#e9ece7;--dim:#a0aaa1;
- --sun:#efb040;--bat:#5cc48c;--load:#7fb0ee;--bad:#ff8a80;--track:#2b312b;--btn:#5cc48c;--btnink:#0d1a12}}
-*{box-sizing:border-box;margin:0}
-body{background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-variant-numeric:tabular-nums}
-main{max-width:1120px;margin:0 auto;padding:16px 16px 40px;display:grid;gap:14px}
-header{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
-h1{font-size:18px}h2{font-size:15px;margin-bottom:10px}
-.dim{color:var(--dim)}.bad{color:var(--bad)}small{font-size:13px}
-section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;min-width:0}
-#warn{border-color:var(--bad);color:var(--bad);font-weight:600}
-[hidden]{display:none!important}
-.soc{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
-.soc b{font-size:60px;line-height:1;letter-spacing:-2px}
-.bar{position:relative;height:12px;border-radius:6px;background:var(--track);margin:14px 0 4px;overflow:hidden}
-.bar i{display:block;height:100%;background:var(--bat);transition:width .4s}
-.bar u{position:absolute;left:var(--b,90%);top:0;bottom:0;width:2px;background:var(--ink);opacity:.55}
-.mark{position:relative;height:18px;font-size:12px;color:var(--dim)}.mark span{position:absolute;right:calc(100% - var(--b,90%));white-space:nowrap}
-.flow{display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid var(--line);margin-top:12px;padding-top:12px;gap:8px}
-.flow div{min-width:0}.flow span{display:block;font-size:13px;color:var(--dim)}.flow b{font-size:19px;white-space:nowrap}
-.sun{color:var(--sun)}.bat{color:var(--bat)}.load{color:var(--load)}
-button{font:inherit;font-weight:600;min-height:44px;padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
-button:hover{border-color:var(--dim)}button:focus-visible,summary:focus-visible{outline:2px solid var(--load);outline-offset:2px}
-button:disabled{opacity:.55;cursor:default}
-button.main{background:var(--btn);color:var(--btnink);border-color:var(--btn)}
-button.danger{color:var(--bad);border-color:var(--bad)}
-.ctl{display:grid;grid-template-columns:1fr 1fr;gap:14px 16px;align-items:center}
-.ctl p{min-width:0}.ctl button{width:100%}.ctl strong{display:block}
-.seg{display:flex;gap:6px;flex-wrap:wrap}@media (max-width:899px){#perseg{width:100%}#perseg button{padding:6px 2px}}.seg button{flex:1;padding:6px 8px;white-space:nowrap}
-.seg button[aria-pressed=true]{background:var(--ink);color:var(--card);border-color:var(--ink)}
-.head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}.head h2{margin:0}
-.cv{position:relative;height:330px}.cv canvas{touch-action:pan-y!important}
-#cmsg{position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:var(--dim)}
-.leg{display:flex;gap:4px 8px;flex-wrap:wrap;margin-top:6px}
-.leg button{border:0;background:none;padding:4px 8px;font-size:14px}.leg button[aria-pressed=false]{opacity:.5;text-decoration:line-through}
-.leg i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:6px;background:currentColor}
-dl{display:grid;grid-template-columns:1fr auto;gap:7px 14px}dt{color:var(--dim)}dd{margin:0;font-weight:600;text-align:right}
-.note{margin-top:12px;font-size:14px;color:var(--dim)}
-.hrs{display:flex;align-items:flex-end;gap:3px;height:84px;margin-top:12px}
-.hrs div{flex:1;background:var(--sun);border-radius:2px 2px 0 0;min-height:2px}.hrs .past{opacity:.35}
-.hl{display:flex;justify-content:space-between;font-size:12px;color:var(--dim);margin-top:4px}
-details{border-top:1px solid var(--line);padding:4px 0}details:first-of-type{border-top:0}
-summary{cursor:pointer;font-weight:600;padding:10px 0;min-height:44px}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.55 ui-monospace,Menlo,Consolas,monospace;max-height:320px;overflow:auto;padding-bottom:8px}
-dialog{margin:auto;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);padding:20px;width:min(92vw,360px)}
-dialog::backdrop{background:rgb(0 0 0/.5)}dialog p{margin:8px 0 18px}dialog div{display:flex;gap:10px}dialog button{flex:1}
-@media (min-width:900px){main{grid-template-columns:minmax(0,5fr) minmax(0,7fr);align-items:start}
- header,#warn{grid-column:1/-1}.col{display:grid;gap:14px}.cv{height:400px}}
-@media (max-width:899px){.col{display:contents}#s-now{order:1}#s-ctl{order:2}#s-chart{order:3}#s-sun{order:4}#s-health{order:5}#s-more{order:6}header{order:-2}#warn{order:-1}}
-@media (max-width:420px){.flow{grid-template-columns:1fr 1fr}}
-@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+/* Warna = arti: kuning matahari, hijau baterai, biru beban, merah hanya masalah. */
+:root{color-scheme:light;--bg:#e9eee9;--card:#fff;--line:#dbe2db;--ink:#15201a;--dim:#55635a;--sun:#9a5b00;--sunf:#f2a51f;--bat:#13764a;--load:#1f5fae;--bad:#b3261e;--soft:#f3f6f2;--shade:0 1px 2px rgb(20 40 30/.08)}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0b110e;--card:#141c18;--line:#26322b;--ink:#e8efe9;--dim:#9badA2;--sun:#ffc24b;--sunf:#ffc24b;--bat:#4fd08c;--load:#86bcff;--bad:#ff8f85;--soft:#1a2520;--shade:none}}
+*{box-sizing:border-box;margin:0}[hidden]{display:none!important}
+body{background:var(--bg);color:var(--ink);font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1180px;margin:0 auto;padding:12px 12px 36px;display:grid;gap:12px}
+section{background:var(--card);border-radius:14px;padding:16px;min-width:0;box-shadow:var(--shade)}
+h1{font-size:17px}h2{font-size:16px}small{font-size:13px}.dim{color:var(--dim)}.bad{color:var(--bad)!important}.sun{color:var(--sun)}.bat{color:var(--bat)}.load{color:var(--load)}
+.head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+#warn{background:var(--bad);color:var(--card);font-weight:600}
+/* Panel utama: selalu gelap supaya garis aliran energi terbaca */
+#s-now{background:#0f2a20;color:#eef6f0;padding:14px 14px 16px;box-shadow:none}
+#s-now .dim{color:#a9c4b5}#s-now .top{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+#flow{display:block;width:100%;max-width:470px;margin:4px auto 0}
+#flow text{fill:#eef6f0;font-family:inherit}#flow .l{font-size:12.5px;fill:#a9c4b5}#flow .v{font-size:18px;font-weight:700}
+#flow .p{fill:none;stroke:#2a4a3c;stroke-width:3}#flow .n{fill:#183a2d;stroke:#3a5f4e;stroke-width:2}
+#flow .i{fill:none;stroke:#a9c4b5;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+#flow .f{fill:none;stroke-width:4;stroke-linecap:round;stroke-dasharray:3 13;display:none}
+#flow .on .f{display:block;animation:go var(--d,1.4s) linear infinite}@keyframes go{to{stroke-dashoffset:-16}}
+#flow .on .n{stroke:var(--c)}#flow .on .i{stroke:var(--c)}#flow .f{stroke:var(--c)}
+#g-pv{--c:#ffc24b}#g-ac,#g-dc{--c:#86bcff}#g-pln{--c:#dfeae3}#g-pln.off{--c:#ff8f85}#g-pln.off .n,#g-pln.off .i{stroke:var(--c)}#g-pln.off .v{fill:var(--c)}
+#state{text-align:center;font-size:16px;font-weight:600;margin-top:2px}#state2{text-align:center;display:block}
+.act{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
+button{font:inherit;font-weight:600;min-height:44px;padding:8px 12px;border-radius:10px;border:1px solid var(--line);background:var(--soft);color:var(--ink);cursor:pointer}
+button:focus-visible,summary:focus-visible{outline:2px solid var(--load);outline-offset:2px}button:disabled{opacity:.55;cursor:default}
+.act button{min-height:50px;background:#183a2d;border-color:#3a5f4e;color:#eef6f0}.act button.main{background:#4fd08c;border-color:#4fd08c;color:#082015}
+button.main{background:var(--bat);border-color:var(--bat);color:var(--card)}button.danger{color:var(--bad);border-color:var(--bad)}
+/* Angka lengkap */
+.num{display:grid;grid-template-columns:repeat(2,1fr);gap:1px;background:var(--line);padding:0;overflow:hidden}
+.num div{background:var(--card);padding:12px 14px;min-width:0}.num span{display:block;font-size:13px;color:var(--dim)}.num b{display:block;font-size:21px;line-height:1.25}.num small{display:block;color:var(--dim);line-height:1.3}
+/* Cuaca */
+.wx{display:grid;grid-template-columns:1fr 1fr;gap:16px}.wx>div{display:flex;flex-direction:column}.wx h3{font-size:14px;color:var(--dim);font-weight:600}
+.wx .t{display:flex;align-items:center;gap:8px;margin:4px 0 6px}.wx svg{width:38px;height:38px;flex:none}.wx .t b{font-size:21px;line-height:1.1;display:block}
+.wx p{font-size:14px}.wx p:last-of-type{margin-bottom:10px}.hrs{display:flex;align-items:flex-end;gap:2px;height:56px;margin-top:auto;border-bottom:1px solid var(--line)}
+.hrs i{flex:1;background:var(--sunf);border-radius:2px 2px 0 0;min-height:1px}.hrs .past{opacity:.35}.hl{display:flex;justify-content:space-between;font-size:12px;color:var(--dim)}
+table{width:100%;border-collapse:collapse;font-size:14px}th{font-weight:600;color:var(--dim);font-size:13px}td,th{padding:6px 4px;border-top:1px solid var(--line);text-align:right}td:first-child,th:first-child{text-align:left}tr:first-child th{border-top:0}
+.seg{display:flex;gap:4px;background:var(--soft);padding:4px;border-radius:12px}.seg button{border:0;background:none;padding:4px 10px;min-height:40px;white-space:nowrap}.seg button[aria-pressed=true]{background:var(--card);box-shadow:0 1px 3px rgb(0 0 0/.25)}
+@media (prefers-color-scheme:dark){.seg button[aria-pressed=true]{background:#2d3d34}}
+.cv{position:relative;height:330px}.cv canvas{touch-action:pan-y!important}#cmsg{position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:var(--dim)}
+.leg{display:flex;flex-wrap:wrap;gap:2px 6px}.leg button{border:0;background:none;padding:4px 8px;font-size:14px}.leg button[aria-pressed=false]{opacity:.5;text-decoration:line-through}.leg i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:6px;background:currentColor}
+dl{display:grid;grid-template-columns:auto 1fr;gap:0}dt,dd{padding:7px 0;border-top:1px solid var(--line);margin:0}dt{color:var(--dim)}dd{font-weight:600;text-align:right;padding-left:12px}dl>:nth-child(-n+2){border-top:0}
+.note{font-size:14px;color:var(--dim);margin-top:10px}
+.ev{list-style:none;padding:0}.ev li{display:grid;grid-template-columns:92px 1fr;gap:8px;padding:8px 0;border-top:1px solid var(--line)}.ev li:first-child{border-top:0}.ev time{color:var(--dim);font-size:14px}.ev small{display:block;color:var(--dim)}
+summary{cursor:pointer;font-weight:600;padding:12px 0 4px;min-height:44px;color:var(--load)}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;max-height:320px;overflow:auto}
+dialog{margin:auto;border:0;border-radius:14px;background:var(--card);color:var(--ink);padding:20px;width:min(92vw,360px)}dialog::backdrop{background:rgb(0 0 0/.55)}dialog p{margin:8px 0 18px}dialog div{display:flex;gap:10px}dialog button{flex:1}
+@media (max-width:899px){.col{display:contents}#s-now{order:1}#s-num{order:2}#s-wx{order:3}#s-chart{order:4}#s-ev{order:5}#s-health{order:6}#s-pi{order:7}#warn{order:0}#perseg{width:100%}#perseg button{flex:1;padding:4px 0;font-size:clamp(12.5px,3.8vw,15px)}}
+@media (min-width:900px){main{grid-template-columns:minmax(0,5fr) minmax(0,7fr);align-items:start;padding:18px}#warn{grid-column:1/-1}.col{display:grid;gap:12px}.duo{display:grid;grid-template-columns:1fr 1fr;gap:12px;align-items:start}}
+@media (max-width:899px){.duo{display:contents}}
+@media (prefers-reduced-motion:reduce){#flow .on .f{animation:none;stroke-dasharray:none;opacity:.6}}
 </style>
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<g id="w-cerah" fill="none" stroke="var(--sunf)" stroke-width="2.4" stroke-linecap="round"><circle cx="20" cy="20" r="7" fill="var(--sunf)"/><path d="M20 5v4M20 31v4M5 20h4M31 20h4M9.4 9.4l2.8 2.8M27.8 27.8l2.8 2.8M30.6 9.4l-2.8 2.8M12.2 27.8l-2.8 2.8"/></g>
+<path id="w-malam" d="M27 24.5A11.5 11.5 0 0 1 16 9a11.5 11.5 0 1 0 14.5 14.6 11 11 0 0 1-3.5.9z" fill="var(--sunf)"/>
+<path id="awan" d="M12 29a6.5 6.5 0 0 1-.6-13A9 9 0 0 1 28.500 14.600 7.300 7.300 0 0 1 28 29z" fill="var(--dim)"/>
+<g id="w-sebagian"><circle cx="27" cy="13" r="6.500" fill="var(--sunf)"/><use href="#awan"/></g><use id="w-awan" href="#awan"/>
+<g id="w-hujan"><use href="#awan" y="-5"/><path d="M14 28l-2 6M21 28l-2 6M28 28l-2 6" stroke="var(--load)" stroke-width="2.400" stroke-linecap="round"/></g>
+<g id="w-petir"><use href="#awan" y="-5"/><path d="M22 25l-5 7h5l-3 6" stroke="var(--sunf)" stroke-width="2.600" fill="none" stroke-linejoin="round" stroke-linecap="round"/></g>
+</defs></svg>
 <main>
-<header><h1>Bluetti rumah</h1><small class="dim" id="upd">Menghubungi Pi…</small></header>
 <section id="warn" role="alert" hidden></section>
-
 <div class="col">
 <section id="s-now">
-  <div class="soc"><b id="soc">--%</b><span id="state" class="dim">Memuat data baterai…</span></div>
-  <div class="bar"><i id="socbar" style="width:0"></i><u></u></div>
-  <div class="mark"><span id="batas"></span></div>
-  <div class="flow">
-    <div><span>Panel surya</span><b class="sun" id="pv">--</b></div>
-    <div><span>Beban AC</span><b class="load" id="ac">--</b></div>
-    <div><span>Beban DC</span><b class="load" id="dc">--</b></div>
-    <div><span>PLN</span><b id="grid">--</b></div>
-  </div>
+ <div class="top"><h1>Bluetti rumah</h1><small class="dim" id="upd">Menghubungi Pi…</small></div>
+ <svg id="flow" viewBox="0 0 360 286" role="img" aria-label="Aliran listrik panel, PLN, baterai, dan beban">
+  <g id="g-pv"><path class="p" d="M44 84V106Q44 118 56 118H120"/><path class="f" d="M44 84V106Q44 118 56 118H120"/><circle class="n" cx="44" cy="54" r="29"/><path class="i" d="M31 65l4-21h18l4 21zM33 54.500h22M44 44v21"/><text class="l" x="82" y="46">Panel surya</text><text class="v" x="82" y="67" id="pv">--</text></g>
+  <g id="g-pln"><path class="p" d="M316 84V106Q316 118 304 118H240" stroke-dasharray="2 7"/><circle class="n" cx="316" cy="54" r="29"/><path class="i" d="M318 40l-9 15h7l-2 13 9-15h-7z"/><text class="l" x="278" y="46" text-anchor="end">PLN</text><text class="v" x="278" y="67" text-anchor="end" id="grid">--</text></g>
+  <g id="g-ac"><path class="p" d="M120 168H56Q44 168 44 180V202"/><path class="f" d="M120 168H56Q44 168 44 180V202"/><circle class="n" cx="44" cy="232" r="29"/><path class="i" d="M31 232l13-12 13 12M35 229v14h18v-14M41 243v-8h6v8"/><text class="l" x="82" y="228">Beban AC</text><text class="v" x="82" y="249" id="ac">--</text></g>
+  <g id="g-dc"><path class="p" d="M240 168H304Q316 168 316 180V202"/><path class="f" d="M240 168H304Q316 168 316 180V202"/><circle class="n" cx="316" cy="232" r="29"/><path class="i" d="M310 219v7M322 219v7M306 226h20v5a10 10 0 0 1-20 0zM316 241v6"/><text class="l" x="278" y="228" text-anchor="end">Beban DC</text><text class="v" x="278" y="249" text-anchor="end" id="dc">--</text></g>
+  <circle cx="180" cy="143" r="63" fill="#0f2a20" stroke="#2a4a3c" stroke-width="11"/>
+  <circle id="ring" cx="180" cy="143" r="63" fill="none" stroke="#4fd08c" stroke-width="11" stroke-linecap="round" pathLength="100" stroke-dasharray="0 100" transform="rotate(-90 180 143)"/>
+  <path id="tick" d="M180 71V89" stroke="#fff" stroke-width="3"/>
+  <text x="180" y="153" text-anchor="middle" style="font-size:40px;font-weight:700" id="soc">--</text><text class="l" x="180" y="174" text-anchor="middle">persen</text>
+ </svg>
+ <p id="state">Memuat data baterai…</p><small class="dim" id="state2"></small>
+ <div class="act"><button id="b-ac" disabled>Memuat…</button><button id="b-auto" disabled>Memuat…</button></div>
+ <p id="actmsg" role="status" hidden style="margin-top:10px"></p>
 </section>
-
-<section id="s-ctl"><div class="ctl">
-  <p><strong id="acst">Keluaran AC</strong><small class="dim" id="rule">Aturan terakhir: --</small></p>
-  <button id="b-ac" disabled>Memuat…</button>
-  <p><strong id="autost">Otomasi</strong><small class="dim" id="autonote">Mengatur AC sesuai baterai dan PLN</small></p>
-  <button id="b-auto" disabled>Memuat…</button>
-</div><p class="note" id="actmsg" role="status" hidden></p></section>
-
-<section id="s-sun">
-  <div class="head"><h2>Perkiraan matahari</h2><div class="seg" id="dayseg"><button data-d="today" aria-pressed="true">Hari ini</button><button data-d="tomorrow" aria-pressed="false">Besok</button></div></div>
-  <p id="suntxt" class="dim">Memuat prakiraan…</p>
-  <div class="hrs" id="hrs"></div><div class="hl"><span>06:00</span><span>12:00</span><span>17:00</span></div>
-</section>
+<section id="s-num" class="num"></section>
+<section id="s-wx"><div class="wx" id="wx">Memuat cuaca…</div>
+ <details><summary>Rincian matahari per jam</summary><table id="wt"></table></details></section>
 </div>
-
 <div class="col">
-<section id="s-chart">
-  <div class="head"><h2>Riwayat baterai dan daya</h2>
-  <div class="seg" id="perseg"><button data-h="6" aria-pressed="false">6 jam</button><button data-h="24" aria-pressed="true">1 hari</button><button data-h="168" aria-pressed="false">7 hari</button><button data-h="720" aria-pressed="false">30 hari</button></div></div>
-  <div class="cv"><canvas id="cv" role="img" aria-label="Grafik persen baterai, daya panel, dan beban"></canvas><div id="cmsg">Memuat grafik…</div></div>
-  <div class="leg" id="leg"><button class="bat" data-i="0" aria-pressed="true"><i></i>Baterai</button><button class="sun" data-i="1" aria-pressed="true"><i></i>Panel</button><button class="load" data-i="2" aria-pressed="true"><i></i>Beban</button><button id="b-zoom" class="dim" hidden>Kembalikan zoom</button></div>
-  <p class="note" id="sum"></p>
-</section>
-
-<section id="s-health">
-  <h2>Kesehatan baterai</h2>
-  <dl id="health"><dt>Memuat pengukuran…</dt><dd></dd></dl>
-  <p class="note" id="hnote"></p>
-</section>
-
-<section id="s-more">
-  <details id="d-log"><summary>Log otomasi</summary><pre id="log">Memuat log…</pre></details>
-  <details id="d-sys"><summary>Kondisi Raspberry Pi</summary><dl id="sys"><dt>Membaca kondisi Pi…</dt><dd></dd></dl><p style="margin:14px 0 6px"><button class="danger" id="b-reboot">Reboot Pi</button></p></details>
-</section>
+<section id="s-chart"><div class="head"><h2>Riwayat baterai dan daya</h2><div class="seg" id="perseg"><button data-h="1" aria-pressed="false">1 jam</button><button data-h="6" aria-pressed="false">6 jam</button><button data-h="24" aria-pressed="true">1 hari</button><button data-h="168" aria-pressed="false">7 hari</button><button data-h="720" aria-pressed="false">30 hari</button></div></div>
+ <div class="cv"><canvas id="cv" role="img" aria-label="Grafik persen baterai, daya panel, dan beban"></canvas><div id="cmsg">Memuat grafik…</div></div>
+ <div class="leg" id="leg"><button class="bat" data-i="0" aria-pressed="true"><i></i>Baterai</button><button class="sun" data-i="1" aria-pressed="true"><i></i>Panel</button><button class="load" data-i="2" aria-pressed="true"><i></i>Beban</button><button id="b-zoom" class="dim" hidden>Kembalikan zoom</button></div>
+ <p class="note" id="sum"></p></section>
+<div class="duo">
+<section id="s-ev"><h2>Kejadian otomasi</h2><ul class="ev" id="ev"></ul><details id="d-log"><summary>Log lengkap</summary><pre id="log"></pre></details></section>
+<section id="s-health"><h2 style="margin-bottom:6px">Kesehatan baterai</h2><dl id="health"></dl><p class="note" id="hnote"></p><details><summary>Riwayat pengukuran</summary><table id="ht"></table></details></section>
+</div>
+<section id="s-pi"><div class="head" style="flex-wrap:nowrap"><h2>Raspberry Pi dan sambungan</h2><button class="danger" id="b-reboot">Reboot Pi</button></div><dl id="sys"><dt>Membaca kondisi Pi…</dt><dd></dd></dl></section>
 </div>
 </main>
-
 <dialog id="dlg"><h2 id="dt"></h2><p id="dp"></p><div><button id="dn">Batal</button><button id="dy" class="main"></button></div></dialog>
-
 <script>
-const $=id=>document.getElementById(id), css=v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const INIT=/*INIT*/null;
+const $=id=>document.getElementById(id),css=v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 const nf=(v,d=0)=>v==null?'--':Number(v).toLocaleString('id-ID',{minimumFractionDigits:d,maximumFractionDigits:d});
-const W=v=>v==null?'--':nf(v)+' W';
+const W=v=>v==null?'--':nf(v)+' W',sg=(v,d=0)=>(v>0?'+':'')+nf(v,d);
 const dur=t=>t.replace(/[↑↓]/g,'').trim().replace(/(\d)([dhm])\b/g,(_,n,u)=>n+{d:' hari',h:' jam',m:' menit'}[u]);
-const CUACA={'☀️':'cerah','🌙':'malam cerah','🌤️':'cerah berawan','⛅':'berawan','🌧️':'hujan','⛈️':'hujan petir'};
-let S=null, day='today', waitAc=null, chart=null, rules=[], hours=24, req=0;
-
-function ask(t,p,y,danger){return new Promise(ok=>{$('dt').textContent=t;$('dp').textContent=p;$('dy').textContent=y;
-  $('dy').className=danger?'danger':'main';const d=$('dlg');d.returnValue='';
-  $('dy').onclick=()=>d.close('y');$('dn').onclick=()=>d.close('');d.onclose=()=>ok(d.returnValue==='y');d.showModal();});}
+const CUACA={'☀️':['cerah','cerah'],'🌙':['malam cerah','malam'],'🌤️':['cerah berawan','sebagian'],'⛅':['berawan','awan'],'🌧️':['hujan','hujan'],'⛈️':['hujan petir','petir']};
+const cua=i=>CUACA[i]||['','awan'];
+const ATURAN={A2:'AC mati, baterai 40%',A3:'AC menyala, siang',A4s:'AC mati, simpan untuk malam',A5:'AC mati, malam',A6:'AC menyala, PLN padam',A7:'AC mati, PLN pulih',A8:'AC mati, kalibrasi',A1:'AC menyala, pagi',A1b:'AC menyala, pagi'};
+let S=null,waitAc=null,chart=null,rules=[],hours=24,req=0;
+const el=(t,x,c)=>{const e=document.createElement(t);if(x!=null)e.textContent=x;if(c)e.className=c;return e;};
+function ask(t,p,y,danger){return new Promise(ok=>{$('dt').textContent=t;$('dp').textContent=p;$('dy').textContent=y;$('dy').className=danger?'danger':'main';const d=$('dlg');d.returnValue='';$('dy').onclick=()=>d.close('y');$('dn').onclick=()=>d.close('');d.onclose=()=>ok(d.returnValue==='y');d.showModal();});}
 const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})}).then(r=>{if(!r.ok)throw 0;});
-function msg(t,bad){const m=$('actmsg');m.hidden=!t;m.textContent=t||'';m.classList.toggle('bad',!!bad);}
-function rows(el,list){el.replaceChildren(...list.flatMap(([a,b])=>{const t=document.createElement('dt'),d=document.createElement('dd');t.textContent=a;d.textContent=b;return[t,d];}));}
-
-async function poll(){
-  try{const r=await fetch('/api/status',{signal:AbortSignal.timeout(12000)});if(!r.ok)throw 0;S=await r.json();draw();}
-  catch(e){$('upd').textContent='Pi tidak menjawab';warn('Pi tidak menjawab. Angka di bawah mungkin sudah lama. Halaman mencoba lagi sendiri.');}
-  setTimeout(poll,5000);
-}
+function msg(t){$('actmsg').hidden=!t;$('actmsg').textContent=t||'';}
 function warn(t){$('warn').hidden=!t;$('warn').textContent=t||'';}
+function rows(e,l){e.replaceChildren(...l.flatMap(([a,b,c])=>[el('dt',a),el('dd',b,c)]));}
+function table(e,h,l){const r=(x,t)=>{const q=el('tr');q.append(...x.map(v=>el(t,v)));return q;};e.replaceChildren(r(h,'th'),...l.map(x=>r(x,'td')));}
+async function poll(){
+ try{const r=await fetch('/api/status',{signal:AbortSignal.timeout(12000)});if(!r.ok)throw 0;S=await r.json();draw();}
+ catch(e){$('upd').textContent='Pi tidak menjawab';warn('Pi tidak menjawab. Angka di bawah mungkin sudah lama. Halaman mencoba lagi sendiri.');}
+ setTimeout(poll,5000);}
 function draw(){
-  const s=S,out=(s.ac_out||0)+(s.dc_out||0),net=(s.pv||0)-out;
-  $('upd').textContent='Diperbarui '+s.time;
-  warn(!s.fresh?'Data dari Bluetti berhenti masuk. Watchdog di Pi akan menyambungkan ulang dalam beberapa menit.':!s.auto_active?'Layanan otomasi mati. AC tidak diatur otomatis.':'');
-  $('soc').textContent=s.soc==null?'--%':nf(s.soc)+'%';
-  $('soc').className=s.soc!=null&&s.soc<=40?'bad':'';
-  $('socbar').style.width=(s.soc||0)+'%';
-  if(s.batas!=null){document.documentElement.style.setProperty('--b',s.batas+'%');$('batas').textContent='AC ditahan mulai '+s.batas+'%';}
-  const rem=s.time_rem&&s.time_rem!=='--'?dur(s.time_rem):'';
-  $('state').textContent=net>10?'Mengisi '+W(net)+(rem?', penuh sekitar '+rem+' lagi':''):net<-10?'Terpakai '+W(-net)+(rem?', sisa sekitar '+rem:''):'Diam, tidak mengisi dan tidak terpakai';
-  $('pv').textContent=W(s.pv);$('ac').textContent=s.ac_on==='ON'?W(s.ac_out):'Mati';$('dc').textContent=s.dc_on==='ON'?W(s.dc_out):'Mati';
-  $('grid').textContent=s.grid_v==null?'--':s.grid_v<50?'Padam':nf(s.grid_v)+' V';$('grid').className=s.grid_v!=null&&s.grid_v<50?'bad':'';
-  const on=s.ac_on==='ON',known=on||s.ac_on==='OFF';
-  $('acst').textContent='Keluaran AC '+(known?(on?'menyala':'mati'):'belum terbaca');
-  $('rule').textContent='Aturan terakhir: '+s.last_rule;
-  if(waitAc){if(s.ac_on===waitAc.v){msg('AC sudah '+(on?'menyala.':'mati.'));waitAc=null;}
-    else if(Date.now()>waitAc.t){msg('Bluetti belum mengikuti perintah. Coba lagi, atau cek sambungan Bluetooth di log.',true);waitAc=null;}}
-  $('b-ac').disabled=!known||!!waitAc;$('b-ac').textContent=waitAc?'Mengirim…':on?'Matikan AC':'Nyalakan AC';$('b-ac').className=on?'':'main';
-  $('autost').textContent=!s.auto_active?'Otomasi mati':s.auto_paused?'Otomasi dijeda':'Otomasi berjalan';
-  $('autonote').textContent=s.auto_paused?'Hanya batas aman 40% yang tetap bekerja':'Mengatur AC sesuai baterai dan PLN';
-  $('b-auto').disabled=false;$('b-auto').textContent=s.auto_paused?'Lanjutkan':'Jeda otomasi';
-  sun();health();
-  const l=$('log'),b=l.scrollHeight-l.scrollTop-l.clientHeight<30;l.textContent=(s.log||[]).join('\n')||'Log masih kosong.';if(b)l.scrollTop=l.scrollHeight;
+ const s=S,out=(s.ac_out||0)+(s.dc_out||0),net=Math.round((s.pv||0)-out),on=s.ac_on==='ON',known=on||s.ac_on==='OFF',mati=s.grid_v!=null&&s.grid_v<50;
+ $('upd').textContent=s.time+', '+(s.fresh?'data baru':'data lama');
+ warn(!s.fresh?'Data dari Bluetti berhenti masuk. Pi akan menyambungkan ulang dalam beberapa menit.':!s.auto_active?'Layanan otomasi mati. AC tidak diatur otomatis.':'');
+ $('soc').textContent=nf(s.soc);$('ring').setAttribute('stroke-dasharray',(s.soc||0)+' 100');$('ring').setAttribute('stroke',s.soc<=40?'#ff8f85':'#4fd08c');
+ $('tick').hidden=s.batas==null;if(s.batas!=null)$('tick').setAttribute('transform',`rotate(${s.batas*3.6} 180 143)`);
+ const fl=(id,w,act)=>{const g=$(id);g.classList.toggle('on',act);g.style.setProperty('--d',Math.max(.35,1.6-w/500)+'s');};
+ fl('g-pv',s.pv||0,s.pv>0);fl('g-ac',s.ac_out||0,on&&s.ac_out>0);fl('g-dc',s.dc_out||0,s.dc_out>0);$('g-pln').setAttribute('class',mati?'off':s.grid_v!=null?'on':'');
+ $('pv').textContent=W(s.pv);$('ac').textContent=on?W(s.ac_out):known?'Mati':'--';$('dc').textContent=s.dc_on==='ON'?W(s.dc_out):'Mati';$('grid').textContent=s.grid_v==null?'--':mati?'Padam':nf(s.grid_v)+' V';
+ const rem=s.time_rem&&s.time_rem!=='--'?dur(s.time_rem):'';
+ $('state').textContent=net>10?'Mengisi '+W(net):net<-10?'Terpakai '+W(-net):'Baterai diam';
+ $('state2').textContent=mati?'PLN padam, AC mati bila baterai turun ke 40%':s.batas==null?'':(on?'AC mati bila turun ke ':'Garis putih: AC ditahan mulai ')+s.batas+'%';
+ if(waitAc){if(s.ac_on===waitAc.v){msg('AC sudah '+(on?'menyala.':'mati.'));waitAc=null;}else if(Date.now()>waitAc.t){msg('Bluetti belum mengikuti perintah. Coba lagi, atau cek sambungan Bluetti di bagian bawah.');waitAc=null;}}
+ $('b-ac').disabled=!known||!!waitAc;$('b-ac').textContent=waitAc?'Mengirim…':on?'Matikan AC':'Nyalakan AC';$('b-ac').className=on?'':'main';
+ $('b-auto').disabled=false;$('b-auto').textContent=s.auto_paused?'Lanjutkan otomasi':'Jeda otomasi';
+ const irr=s.forecast_irr,eff=irr>20&&s.pv>0?Math.round(s.pv/(irr*.715)*100):null,tr=s.soc_trend;
+ const N=[['Bersih',sg(net)+' W',net>10?'masuk ke baterai':net<-10?'keluar dari baterai':'seimbang',net>10?'bat':net<-10?'load':''],
+  ['Tren baterai',tr==null?'--':sg(tr,1)+'% /jam','rata-rata 1 jam terakhir',tr>0?'bat':''],
+  [net>10?'Penuh dalam':'Sisa waktu',rem||'--',rem?'menurut Bluetti':'baterai sedang diam'],
+  ['Beban total',W(out),'AC '+(on?W(s.ac_out):'mati')+', DC '+(s.dc_on==='ON'?W(s.dc_out):'mati'),'load'],
+  ['Panel hari ini',nf(s.pv_today,1)+' kWh',s.absorbed_pct==null?'':s.absorbed_pct+'% dari perkiraan','sun'],
+  ['Terpakai hari ini',nf(s.load_today,1)+' kWh','dari Bluetti','load'],
+  ['Kinerja panel',eff==null?'--':eff+'%',eff==null?'belum ada matahari':'dibanding prakiraan saat ini','sun'],
+  ['PLN',mati?'Padam':s.grid_v==null?'--':nf(s.grid_v,1)+' V',mati?'baterai mengambil alih':s.grid_v<198?'agak rendah':'normal',mati?'bad':''],
+  ['Otomasi',!s.auto_active?'Mati':s.auto_paused?'Dijeda':'Berjalan',s.auto_paused?'hanya batas 40% bekerja':'mengatur AC sendiri',!s.auto_active||s.auto_paused?'bad':'bat'],
+  ['Batas AC sekarang',s.batas==null?'--':s.batas+'%','mengikuti sisa matahari']];
+ $('s-num').replaceChildren(...N.map(([a,b,c,k])=>{const d=el('div');d.append(el('span',a),el('b',b,k),el('small',c));return d;}));
+ wx();health();events();
+ const l=$('log'),b=l.scrollHeight-l.scrollTop-l.clientHeight<30;l.textContent=(s.log||[]).join('\n')||'Log masih kosong.';if(b)l.scrollTop=l.scrollHeight;
 }
-function sun(){
-  const w=S.weather;if(!w){$('suntxt').textContent='Prakiraan cuaca belum bisa diambil. Dicoba lagi otomatis.';$('hrs').replaceChildren();return;}
-  const t=day==='today',d=w[day],c=CUACA[d.icon]||'';
-  $('suntxt').textContent=t?`Masuk ${nf(S.pv_today,1)} kWh dari perkiraan ${nf(d.pv_est,1)} kWh.`+(d.rem_kwh>0?` Sisa sekitar ${nf(d.rem_kwh,1)} kWh.`:'')+` Sekarang ${c}, ${nf(d.temp,1)}°C.`
-    :`Perkiraan ${nf(d.pv_est,1)} kWh, ${c}, suhu tertinggi ${nf(d.temp,1)}°C.`;
-  const h=(t?w.irr_today:w.irr_tomorrow).filter(x=>x.h>=6&&x.h<=17),now=new Date().getHours();
-  $('hrs').replaceChildren(...h.map(x=>{const e=document.createElement('div');e.style.height=Math.min(100,x.irr/10)+'%';e.title=`${x.h}:00, ${nf(x.irr)} W/m², ${CUACA[x.icon]||''}`;if(t&&x.h<now)e.className='past';return e;}));
+function wx(){
+ const w=S.weather;if(!w){$('wx').textContent='Prakiraan cuaca belum bisa diambil. Dicoba lagi otomatis.';return;}
+ const now=new Date().getHours(),day=a=>(a||[]).filter(x=>x.h>=6&&x.h<=17);
+ const card=(nm,d,hrs,t,l)=>{const c=el('div');const [nmC,ic]=cua(d.icon);c.append(el('h3',nm));const r=el('div',null,'t');r.innerHTML=`<svg viewBox="0 0 40 40" aria-hidden="true"><use href="#w-${ic}"/></svg>`;const q=el('div');q.append(el('b',nf(d.temp,1)+'°C'),el('small',nmC,'dim'));r.append(q);c.append(r,...l.map(x=>el('p',x)));
+  const g=el('div',null,'hrs');g.append(...hrs.map(x=>{const i=el('i');i.style.height=Math.min(100,x.irr/10)+'%';if(t&&x.h<now)i.className='past';return i;}));const f=el('div',null,'hl');f.append(el('span','06'),el('span','12'),el('span','17'));c.append(g,f);return c;};
+ const t=w.today,m=w.tomorrow,ht=day(w.irr_today),hm=day(w.irr_tomorrow);
+ $('wx').replaceChildren(card('Hari ini',t,ht,true,['Perkiraan '+nf(t.pv_est,1)+' kWh',t.rem_kwh>0?'Sisa '+nf(t.rem_kwh,1)+' kWh':'Masuk '+nf(S.pv_today,1)+' kWh','Sinar '+nf(t.irr_now)+' W/m²']),
+  card('Besok',m,hm,false,['Perkiraan '+nf(m.pv_est,1)+' kWh',m.irr_trend==='↑'?'Lebih cerah dari hari ini':m.irr_trend==='↓'?'Lebih redup dari hari ini':'Mirip hari ini','Sinar rata-rata '+nf(m.avg_irr)+' W/m²']));
+ const k=x=>x?nf(x.irr*.715/1000,2)+' kWh, '+cua(x.icon)[0]:'--';
+ table($('wt'),['Jam','Hari ini','Besok'],ht.map((x,i)=>[String(x.h).padStart(2,'0')+':00',k(x),k(hm[i])]));
 }
+const tgl=d=>d.slice(8,10)+'/'+d.slice(5,7);
 function health(){
-  const g=S.degradation,c=S.calibration_days;
-  const L=[];
-  if(g)L.push(['Kapasitas terukur',nf(g.last_wh)+' Wh'],['Dibanding baru (2.048 Wh)',nf(g.last_wh/20.48)+'%'],['Tanggal ukur',g.last_date.slice(0,10).split('-').reverse().join('-')]);
-  L.push(['Terakhir penuh (kalibrasi)',c==null?'belum tercatat':c===0?'hari ini':c+' hari lalu']);
-  rows($('health'),L);
-  $('hnote').textContent=(c!=null&&c>=4?'Sudah '+c+' hari tidak penuh, jadi angka persen bisa terbaca lebih tinggi dari isi sebenarnya. ':'')
-    +'Kapasitas diukur dari listrik yang keluar, belum ditambah rugi inverter. Ukuran baru muncul bila AC menyala minimal 25 menit tanpa matahari.';
+ const g=S.degradation,c=S.calibration_days,L=[];
+ if(g){const n=g.deg_pct;L.push(['Kapasitas terukur',nf(g.last_wh)+' Wh'],['Dibanding baru (2.048 Wh)',nf(g.last_wh/20.48)+'%'],['Pengukuran pertama',nf(g.baseline)+' Wh'],['Perubahan sejak itu',(n>0?'turun ':'naik ')+nf(Math.abs(n),1)+'%'],['Tanggal ukur',g.last_date.slice(0,10).split('-').reverse().join('-')],['Beban saat diukur',W(g.avg_load_w)],['Jumlah pengukuran',nf(g.count)]);
+  table($('ht'),['Tanggal','Baterai','Kapasitas'],(g.recent||[]).map(x=>[tgl(x.date),nf(x.a)+' ke '+nf(x.b)+'%',nf(x.wh)+' Wh']));}
+ L.push(['Terakhir penuh',c==null?'belum tercatat':c===0?'hari ini':c+' hari lalu'],['Kalibrasi berikutnya',c==null||c>=7?'menunggu siang':c===6?'besok':(7-c)+' hari lagi']);
+ rows($('health'),L);
+ $('hnote').textContent=(c>=4?'Sudah '+c+' hari tidak penuh, angka persen bisa terbaca lebih tinggi dari isi sebenarnya. ':'')+'Ketelitian ukuran sekitar 8%, jadi beda kecil belum berarti baterai menurun.';
 }
-
-$('dayseg').onclick=e=>{const b=e.target.closest('button');if(!b)return;day=b.dataset.d;press($('dayseg'),b);if(S)sun();};
-function press(box,b){box.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));}
+function events(){
+ const E=(S.events||[]).map(e=>{const l=el('li'),d=el('div',ATURAN[e.rule]||e.label);d.append(el('small',e.rule+(e.info?', '+e.info:'')));l.append(el('time',tgl(e.ts)+' '+e.time),d);return l;});
+ $('ev').replaceChildren(...(E.length?E:[el('li','Belum ada kejadian dalam 3 hari terakhir.')]));
+}
 $('b-ac').onclick=async()=>{const v=S.ac_on==='ON'?'OFF':'ON';
-  if(!await ask(v==='ON'?'Nyalakan AC?':'Matikan AC?',v==='ON'?'Beban rumah akan memakai baterai.':'Beban yang memakai baterai akan terputus dari Bluetti.',v==='ON'?'Nyalakan':'Matikan',v==='OFF'))return;
-  try{await post('/api/action',{type:'ac',value:v});waitAc={v,t:Date.now()+20000};msg('Perintah dikirim, menunggu Bluetti…');draw();}catch(e){msg('Perintah gagal dikirim ke Pi.',true);}};
+ if(!await ask(v==='ON'?'Nyalakan AC?':'Matikan AC?',v==='ON'?'Beban rumah akan memakai baterai.':'Beban yang memakai baterai akan terputus dari Bluetti.',v==='ON'?'Nyalakan':'Matikan',v==='OFF'))return;
+ try{await post('/api/action',{type:'ac',value:v});waitAc={v,t:Date.now()+20000};msg('Perintah dikirim, menunggu Bluetti…');draw();}catch(e){msg('Perintah gagal dikirim ke Pi.');}};
 $('b-auto').onclick=async()=>{const p=S.auto_paused;
-  if(!await ask(p?'Lanjutkan otomasi?':'Jeda otomasi?',p?'AC kembali diatur otomatis.':'AC tidak menyala sendiri saat PLN padam. Batas aman 40% tetap bekerja.',p?'Lanjutkan':'Jeda',!p))return;
-  try{await post('/api/action',{type:p?'resume':'pause'});S.auto_paused=!p;msg('');draw();}catch(e){msg('Perintah gagal dikirim ke Pi.',true);}};
+ if(!await ask(p?'Lanjutkan otomasi?':'Jeda otomasi?',p?'AC kembali diatur otomatis.':'AC tidak menyala sendiri saat PLN padam. Batas aman 40% tetap bekerja.',p?'Lanjutkan':'Jeda',!p))return;
+ try{await post('/api/action',{type:p?'resume':'pause'});S.auto_paused=!p;msg('');draw();}catch(e){msg('Perintah gagal dikirim ke Pi.');}};
 $('b-reboot').onclick=async()=>{if(!await ask('Reboot Pi?','Otomasi dan halaman ini berhenti sekitar 1 menit.','Reboot',true))return;
-  try{await post('/api/reboot');warn('Pi sedang reboot. Halaman tersambung lagi sendiri.');}catch(e){warn('Perintah reboot gagal dikirim.');}};
-let st=null;async function sys(){try{const d=await(await fetch('/api/system')).json();
-  rows($('sys'),[['CPU',nf(d.cpu)+'%'],['Suhu',nf(d.temp,1)+'°C'],['Memori',`${d.ram_used} dari ${d.ram_total} MB`],['Kartu SD',`${nf(d.disk_used,1)} dari ${nf(d.disk_total,1)} GB`],['Menyala',dur(d.uptime)]]);}
-  catch(e){rows($('sys'),[['Kondisi Pi gagal dibaca, dicoba lagi',''] ]);}}
-$('d-sys').ontoggle=e=>{clearInterval(st);if(e.target.open){sys();st=setInterval(sys,5000);}};
+ try{await post('/api/reboot');warn('Pi sedang reboot. Halaman tersambung lagi sendiri.');}catch(e){warn('Perintah reboot gagal dikirim.');}};
+async function sys(){if(document.hidden)return;try{const d=await(await fetch('/api/system')).json();
+ rows($('sys'),[['Bluetti (Bluetooth)',S&&S.bt_active?'tersambung '+dur(S.bt_uptime):'terputus',S&&!S.bt_active?'bad':''],['Penerima data (MQTT)',S&&S.mqtt_ok?'tersambung':'terputus',S&&!S.mqtt_ok?'bad':''],['Data terakhir',S?S.last_upd.replace('s ago',' detik lalu').replace('m ago',' menit lalu'):'--'],['CPU',nf(d.cpu)+'%'],['Suhu',nf(d.temp,1)+'°C',d.temp>70?'bad':''],['Memori',`${d.ram_used} dari ${d.ram_total} MB`],['Kartu SD',`${nf(d.disk_used,1)} dari ${nf(d.disk_total,1)} GB`],['Pi menyala',dur(d.uptime)]]);}
+ catch(e){rows($('sys'),[['Kondisi Pi gagal dibaca, dicoba lagi','']]);}}
 $('d-log').ontoggle=()=>{$('log').scrollTop=1e9;};
-
 const marks={id:'marks',afterDatasetsDraw(c){const a=c.chartArea,x=c.scales.x,k=c.ctx;k.save();k.strokeStyle=k.fillStyle=css('--dim');k.font='11px system-ui';k.textAlign='center';let last=-99;
-  for(const r of rules){if(r.i<x.min||r.i>x.max)continue;const p=x.getPixelForValue(r.i);k.globalAlpha=.45;k.setLineDash([3,3]);k.beginPath();k.moveTo(p,a.top);k.lineTo(p,a.bottom);k.stroke();
-    if(p-last>24){k.globalAlpha=1;k.fillText(r.rule,p,a.top-5);last=p;}}k.restore();}};
+ for(const r of rules){if(r.i<x.min||r.i>x.max)continue;const p=x.getPixelForValue(r.i);k.globalAlpha=.45;k.setLineDash([3,3]);k.beginPath();k.moveTo(p,a.top);k.lineTo(p,a.bottom);k.stroke();if(p-last>24){k.globalAlpha=1;k.fillText(r.rule,p,a.top-5);last=p;}}k.restore();}};
 async function load(){
-  const id=++req,m=$('cmsg');m.hidden=false;m.textContent='Memuat grafik…';
-  try{const r=await fetch('/api/chart?hours='+hours,{signal:AbortSignal.timeout(30000)});const d=await r.json();if(id!==req)return;
-    if(!d.labels.length){if(chart){chart.destroy();chart=null;}m.textContent='Belum ada data di rentang ini. Pencatat menulis tiap menit.';$('sum').textContent='';return;}
-    m.hidden=true;rules=hours<=24?d.rules:[];build(d);const q=d.summary;
-    $('sum').textContent=`Panel ${nf(q.pv,1)} kWh, terpakai ${nf(q.load,1)} kWh. `+(q.diff>=0?`Selisih ${nf(q.diff,1)} kWh tersimpan di baterai atau hilang sebagai rugi alat.`:`Kekurangan ${nf(-q.diff,1)} kWh diambil dari baterai.`);
-  }catch(e){if(id===req){m.hidden=false;m.textContent='Grafik gagal dimuat. Pilih rentang lagi untuk mencoba ulang.';}}
-}
+ const id=++req,m=$('cmsg');if(!chart){m.hidden=false;m.textContent='Memuat grafik…';}
+ try{const r=await fetch('/api/chart?hours='+hours,{signal:AbortSignal.timeout(30000)});const d=await r.json();if(id!==req)return;
+  if(!d.labels.length){if(chart){chart.destroy();chart=null;}m.hidden=false;m.textContent='Belum ada data di rentang ini. Pencatat menulis tiap menit.';$('sum').textContent='';return;}
+  m.hidden=true;rules=hours<=24?d.rules:[];build(d);const q=d.summary;
+  $('sum').textContent=`Panel ${nf(q.pv,1)} kWh, terpakai ${nf(q.load,1)} kWh. `+(q.diff>=0?`Selisih ${nf(q.diff,1)} kWh tersimpan di baterai atau hilang sebagai rugi alat.`:`Kekurangan ${nf(-q.diff,1)} kWh diambil dari baterai.`);
+ }catch(e){if(id===req){m.hidden=!!chart;m.textContent='Grafik gagal dimuat. Pilih rentang lagi untuk mencoba ulang.';}}}
 function build(d){
-  const vis=[...$('leg').querySelectorAll('[data-i]')].map(b=>b.getAttribute('aria-pressed')==='true');
-  if(chart)chart.destroy();$('b-zoom').hidden=true;
-  const ds=(l,v,c,y,i)=>({label:l,data:v,borderColor:css(c),backgroundColor:css(c)+'22',fill:i<2,borderWidth:2,pointRadius:0,tension:.15,yAxisID:y,hidden:!vis[i]});
-  const tk={color:css('--dim'),font:{size:12}},gr={color:css('--line')};
-  chart=new Chart($('cv'),{type:'line',plugins:[marks],data:{labels:d.labels,datasets:[ds('Baterai',d.soc,'--bat','p',0),ds('Panel',d.pv,'--sun','w',1),ds('Beban',d.ac_out,'--load','w',2)]},
-   options:{animation:false,responsive:true,maintainAspectRatio:false,layout:{padding:{top:16}},interaction:{mode:'index',intersect:false},
-    plugins:{legend:{display:false},tooltip:{callbacks:{label:i=>` ${i.dataset.label}: ${nf(i.raw)}${i.datasetIndex?' W':'%'}`,afterBody:i=>rules.filter(r=>Math.abs(r.i-i[0].dataIndex)<=1).map(r=>r.time+' '+r.label)}},
-     zoom:{pan:{enabled:true,mode:'x',threshold:15},limits:{x:{minRange:10}},zoom:{wheel:{enabled:true,speed:.08,modifierKey:'ctrl'},pinch:{enabled:true},mode:'x',onZoom:()=>{$('b-zoom').hidden=false;}}}},
-    scales:{x:{ticks:{...tk,maxTicksLimit:innerWidth<600?5:8,maxRotation:0},grid:{display:false}},
-     w:{stack:'s',stackWeight:3,min:0,suggestedMax:100,ticks:{...tk,maxTicksLimit:5,callback:v=>nf(v)+' W'},grid:gr},
-     p:{stack:'s',stackWeight:2,min:0,max:100,offset:true,ticks:{...tk,stepSize:50,callback:v=>v+'%'},grid:gr}}}});
-}
-$('perseg').onclick=e=>{const b=e.target.closest('button');if(!b)return;hours=+b.dataset.h;press($('perseg'),b);load();};
+ const vis=[...$('leg').querySelectorAll('[data-i]')].map(b=>b.getAttribute('aria-pressed')==='true');if(chart)chart.destroy();$('b-zoom').hidden=true;
+ const ds=(l,v,c,y,i)=>({label:l,data:v,borderColor:css(c),backgroundColor:css(c)+'2b',fill:i<2,borderWidth:2,pointRadius:0,tension:.15,yAxisID:y,hidden:!vis[i]}),tk={color:css('--dim'),font:{size:12}},gr={color:css('--line')};
+ chart=new Chart($('cv'),{type:'line',plugins:[marks],data:{labels:d.labels,datasets:[ds('Baterai',d.soc,'--bat','p',0),ds('Panel',d.pv,'--sun','w',1),ds('Beban',d.ac_out,'--load','w',2)]},
+  options:{animation:false,responsive:true,maintainAspectRatio:false,layout:{padding:{top:16}},interaction:{mode:'index',intersect:false},
+  plugins:{legend:{display:false},tooltip:{callbacks:{label:i=>` ${i.dataset.label}: ${nf(i.raw)}${i.datasetIndex?' W':'%'}`,afterBody:i=>rules.filter(r=>Math.abs(r.i-i[0].dataIndex)<=1).map(r=>r.time+' '+(ATURAN[r.rule]||r.label))}},
+   zoom:{pan:{enabled:true,mode:'x',threshold:15},limits:{x:{minRange:10}},zoom:{wheel:{enabled:true,speed:.08,modifierKey:'ctrl'},pinch:{enabled:true},mode:'x',onZoom:()=>{$('b-zoom').hidden=false;}}}},
+  scales:{x:{ticks:{...tk,maxTicksLimit:innerWidth<600?5:8,maxRotation:0},grid:{display:false}},w:{stack:'s',stackWeight:3,min:0,suggestedMax:100,ticks:{...tk,maxTicksLimit:5,callback:v=>nf(v)+' W'},grid:gr},p:{stack:'s',stackWeight:2,min:0,max:100,offset:true,ticks:{...tk,stepSize:50,callback:v=>v+'%'},grid:gr}}}});}
+$('perseg').onclick=e=>{const b=e.target.closest('button');if(!b)return;hours=+b.dataset.h;$('perseg').querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));load();};
 $('leg').onclick=e=>{const b=e.target.closest('[data-i]');if(!b)return;const v=b.getAttribute('aria-pressed')!=='true';b.setAttribute('aria-pressed',v);if(chart)chart.setDatasetVisibility(+b.dataset.i,v),chart.update();};
 $('b-zoom').onclick=()=>{chart.resetZoom();$('b-zoom').hidden=true;};
 matchMedia('(prefers-color-scheme:dark)').addEventListener('change',load);
-poll();addEventListener('DOMContentLoaded',load);setInterval(()=>{if(!document.hidden&&$('b-zoom').hidden)load();},300000);
+if(INIT){S=INIT;draw();setTimeout(poll,3000);}else poll();
+sys();setInterval(sys,10000);addEventListener('DOMContentLoaded',load);setInterval(()=>{if(!document.hidden&&$('b-zoom').hidden)load();},300000);
 </script>
 </body>
 </html>
@@ -797,42 +818,38 @@ def do_action(body):
 # HTTP HANDLER
 # ================================================================
 class Handler(BaseHTTPRequestHandler):
+    def send_body(self, b, ctype, cache="no-store"):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", cache)
+        if len(b) > 1000 and "gzip" in self.headers.get("Accept-Encoding", ""):
+            b = gzip.compress(b, 5)
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers(); self.wfile.write(b)
+
     def do_GET(self):
         if self.path in ("/","/index.html"):
-            b = HTML.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type","text/html;charset=utf-8")
-            self.send_header("Content-Length",str(len(b)))
-            self.end_headers(); self.wfile.write(b)
+            awal = json.dumps(get_status()).replace("<", "\\u003c")
+            self.send_body(HTML.replace("/*INIT*/null", awal).encode("utf-8"), "text/html;charset=utf-8")
 
         elif self.path.startswith("/static/"):
             fname = os.path.basename(self.path)  # tanpa '..': jangan sampai berkas lain terbaca
             fpath = os.path.expanduser(f'~/static/{fname}')
             if os.path.isfile(fpath):
                 with open(fpath,'rb') as body: data=body.read()
-                self.send_response(200)
-                self.send_header('Content-Type','application/javascript')
-                self.send_header('Cache-Control','max-age=604800')
-                self.send_header('Content-Length',str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                self.send_body(data, 'application/javascript', 'max-age=604800')
             else:
                 self.send_response(404)
                 self.end_headers()
             return
         elif self.path == "/api/status":
             b = json.dumps(get_status()).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type","application/json")
-            self.send_header("Content-Length",str(len(b)))
-            self.end_headers(); self.wfile.write(b)
+            self.send_body(b, "application/json")
 
         elif self.path == "/api/system":
             b = json.dumps(get_system_info()).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type","application/json")
-            self.send_header("Content-Length",str(len(b)))
-            self.end_headers(); self.wfile.write(b)
+            self.send_body(b, "application/json")
 
         elif self.path.startswith("/api/chart"):
             from urllib.parse import urlparse,parse_qs
@@ -840,10 +857,7 @@ class Handler(BaseHTTPRequestHandler):
             hours = int(qs.get("hours",["24"])[0])
             label = qs.get("label",["1D"])[0]
             b     = json.dumps(get_chart(hours,label)).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type","application/json")
-            self.send_header("Content-Length",str(len(b)))
-            self.end_headers(); self.wfile.write(b)
+            self.send_body(b, "application/json")
 
         else:
             self.send_response(404); self.end_headers()
@@ -878,6 +892,7 @@ class Handler(BaseHTTPRequestHandler):
 # MAIN
 # ================================================================
 if __name__ == "__main__":
+    threading.Thread(target=weather_thread, daemon=True).start()
     t = threading.Thread(target=mqtt_thread, daemon=True)
     t.start()
     import time; time.sleep(1.5)
