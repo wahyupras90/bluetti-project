@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-chart_server.py — Bluetti Dashboard (2 tab: Control + Chart)
+chart_server.py — Bluetti Dashboard (satu halaman: status, kendali, grafik, kesehatan)
 Port    : 8080
 Service : chart.service
 """
 
-import os, csv, json, re, subprocess, threading, urllib.request
+import bisect, os, csv, json, re, subprocess, threading, urllib.request
 from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import paho.mqtt.client as mqtt
@@ -14,6 +14,7 @@ CSV_FILE      = "/tmp/bluetti_history.csv"
 CSV_DISK      = os.path.expanduser("~/bluetti_history.csv")
 LOG_FILE      = os.path.expanduser("~/bluetti_log.txt")
 LAST_RULE_FILE= os.path.expanduser("~/bluetti_last_rule.txt")
+CALIB_FILE    = os.path.expanduser("~/bluetti_last_calibration.txt")
 PAUSE_FLAG    = "/tmp/automation_paused"
 DEVICE_NAME   = "PR200V2-2551110318791"
 PORT          = 8080
@@ -28,17 +29,6 @@ TOPIC_AC_ON  = f"bluetti/state/{DEVICE_NAME}/ac_output_on"
 TOPIC_CHG    = f"bluetti/state/{DEVICE_NAME}/total_battery_charge_time"
 TOPIC_DCHG   = f"bluetti/state/{DEVICE_NAME}/total_battery_discharge_time"
 TOPIC_CMD    = f"bluetti/command/{DEVICE_NAME}/ac_output_on"
-
-RULE_COLORS = {
-    "A1": "rgba(59,130,246,0.18)",   "A2": "rgba(220,38,38,0.18)",
-    "A3": "rgba(22,163,74,0.18)",    "A4": "rgba(234,88,12,0.18)",
-    "A5": "rgba(202,138,4,0.18)",    "A6": "rgba(147,51,234,0.18)",
-    "A7": "rgba(107,114,128,0.18)",
-}
-RULE_LABELS = {
-    "A1":"A1 Morning ON","A2":"A2 Low SOC","A3":"A3 Recovery",
-    "A4":"A4 Weak Solar","A5":"A5 Standby Night","A6":"A6 Grid Down","A7":"A7 Grid Up",
-}
 
 
 def get_system_info():
@@ -183,6 +173,24 @@ def service_info(name):
         return active, uptime
     except: return False, ""
 
+_pv_cache = {"ts": 0, "val": None}
+
+def get_pv_today():
+    """kWh panel hari ini, dihitung ulang paling sering tiap 60 detik."""
+    import time as _time
+    if _time.time() - _pv_cache["ts"] > 60:
+        midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        _pv_cache["val"] = sum(r["pv"] or 0 for r in read_rows(midnight)) / 60 / 1000
+        _pv_cache["ts"] = _time.time()
+    return _pv_cache["val"]
+
+def calibration_days():
+    try:
+        with open(CALIB_FILE) as f:
+            return (datetime.now().date() - datetime.strptime(f.read().strip(), "%Y-%m-%d").date()).days
+    except (OSError, ValueError):
+        return None
+
 def get_status():
     import time as _time
     with state_lock:
@@ -213,18 +221,9 @@ def get_status():
             time_rem = f"{ts} ↓"; time_rem_dir = -1
 
     # Absorbed PV hari ini dari CSV
-    absorbed_pct = None
+    absorbed_pct = None; pv_today = None
     try:
-        import csv as _csv
-        from datetime import datetime as _dt4
-        today_prefix = _dt4.now().strftime("%Y-%m-%d")
-        pv_today = 0.0
-        for path in [os.path.expanduser("~/bluetti_history.csv"), "/tmp/bluetti_history.csv"]:
-            if not os.path.exists(path): continue
-            with open(path) as _f:
-                for row in _csv.DictReader(_f):
-                    if row.get("timestamp","").startswith(today_prefix):
-                        pv_today += float(row.get("pv") or 0) / 60 / 1000
+        pv_today = get_pv_today()
         w = get_weather()
         if w and w.get("today",{}).get("pv_est"):
             pv_est_total = w["today"]["pv_est"]
@@ -259,6 +258,8 @@ def get_status():
         "est_a2": calc_est_a2(),
         "weather": get_weather(),
         "absorbed_pct": absorbed_pct,
+        "pv_today": round(pv_today, 2) if pv_today is not None else None,
+        "calibration_days": calibration_days(),
         "degradation": load_degradation(),
         "forecast_irr": (get_weather() or {}).get("today", {}).get("irr_now"),
     }
@@ -409,55 +410,43 @@ def calc_est_a2():
 # ================================================================
 # CHART DATA
 # ================================================================
-def load_csv(hours):
-    # Baca dari disk (history lama) + RAM (data terbaru), merge dan deduplikasi
-    import csv as _csv
-    from datetime import datetime as _dt, timedelta as _td
-    cutoff = _dt.now() - _td(hours=hours)
-    seen = set()
-    rows = []
-    for path in [CSV_DISK, CSV_FILE]:
-        if not os.path.exists(path): continue
+def read_rows(cutoff):
+    """Baris history sejak cutoff, dari disk + RAM, urut waktu dan tanpa duplikat.
+    Timestamp dibandingkan sebagai teks: jauh lebih cepat daripada strptime di Pi 3."""
+    cut = cutoff.strftime("%Y-%m-%d %H:%M:%S")
+    rows = {}
+    for path in (CSV_DISK, CSV_FILE):
         try:
             with open(path) as f:
-                for row in _csv.DictReader(f):
+                for line in f:
+                    if line < cut or not line[:1].isdigit(): continue
+                    c = line.rstrip().split(",")
                     try:
-                        ts = _dt.strptime(row["timestamp"], "%Y-%m-%d %H:%M:%S")
-                        if ts < cutoff: continue
-                        key = row["timestamp"]
-                        if key in seen: continue
-                        seen.add(key)
-                        rows.append(row)
-                    except: continue
-        except: continue
-    rows.sort(key=lambda r: r["timestamp"])
-    if not rows: return []
-    # Konversi ke format yang diharapkan get_chart
-    result = []
-    for row in rows:
-        try:
-            ts = datetime.strptime(row["timestamp"], "%Y-%m-%d %H:%M:%S")
-            label_ts = ts.strftime("%H:%M") if hours <= 24 else ts.strftime("%d/%m %H:%M")
-            result.append({
-                "ts":     label_ts,
-                "soc":    float(row["soc"])    if row.get("soc")    else None,
-                "pv":     float(row["pv"])     if row.get("pv")     else None,
-                "ac_out": float(row.get("total_out") or row.get("ac_out") or 0),
-            })
-        except: continue
-    return result
+                        soc = float(c[1]) if c[1] else None
+                        if soc is not None and not 0 <= soc <= 100: soc = None  # pembacaan rusak
+                        rows[c[0]] = {
+                            "ts": c[0], "soc": soc,
+                            "pv": float(c[2]) if c[2] else None,
+                            "ac_out": float(c[7] if len(c) > 7 and c[7] else c[3] or 0),
+                        }
+                    except (IndexError, ValueError): continue
+        except OSError: continue
+    return [rows[k] for k in sorted(rows)]
+
+def load_csv(hours):
+    return read_rows(datetime.now() - timedelta(hours=hours))
 
 def load_rules(hours):
     if not os.path.exists(LOG_FILE): return []
     cutoff = datetime.now() - timedelta(hours=hours)
     events = []; today = datetime.now().strftime("%Y-%m-%d")
-    pat = re.compile(r'^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}|\d{2}:\d{2}:\d{2})\]\s+(A\d+)\s+(.+)$')
+    pat = re.compile(r'^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}|\d{2}:\d{2}:\d{2})\]\s+(A\d+[a-z]?)\s+(.+)$')
     try:
         with open(LOG_FILE) as f:
             for line in f:
                 m = pat.match(line.rstrip())
                 if not m: continue
-                ts_str, rule_id, _ = m.groups()
+                ts_str, rule_id, name = m.groups()
                 try:
                     # Support format lama (HH:MM:SS) dan baru (YYYY-MM-DD HH:MM:SS)
                     if len(ts_str) == 8:
@@ -468,9 +457,8 @@ def load_rules(hours):
                     if ts < cutoff: continue
                     events.append({
                         "rule": rule_id,
-                        "label": RULE_LABELS.get(rule_id, rule_id),
-                        "time_str": ts_str[:5],
-                        "color": RULE_COLORS.get(rule_id,"rgba(255,255,255,0.1)"),
+                        "label": f"{rule_id} {name}",
+                        "ts": ts.strftime("%Y-%m-%d %H:%M:%S"), "time": ts.strftime("%H:%M"),
                     })
                 except: continue
     except: pass
@@ -509,32 +497,37 @@ def load_degradation():
         return None
 
 def downsample(rows, max_points=300):
-    """Downsample rows ke max_points dengan rata-rata."""
+    """Rata-rata per kelompok, supaya puncak singkat tidak hilang atau muncul acak."""
     if len(rows) <= max_points:
         return rows
     step = len(rows) / max_points
-    result = []
+    out = []
     for i in range(max_points):
-        idx = int(i * step)
-        result.append(rows[idx])
-    return result
+        part = rows[int(i * step):int((i + 1) * step)]
+        r = {"ts": part[0]["ts"]}
+        for k in ("soc", "pv", "ac_out"):
+            v = [p[k] for p in part if p[k] is not None]
+            r[k] = round(sum(v) / len(v), 1) if v else None
+        out.append(r)
+    return out
 
 def get_chart(hours, label):
-    rows  = load_csv(hours)
+    rows = load_csv(hours)
+    s    = calc_summary(rows)
+    rows = downsample(rows)
+    stamps = [r["ts"] for r in rows]
     rules = load_rules(hours)
-    s     = calc_summary(rows)
-    # Downsample untuk periode panjang
-    max_pts = 120 if hours >= 720 else 200 if hours >= 168 else 300
-    rows = downsample(rows, max_pts)
+    for r in rules:
+        r["i"] = max(0, min(bisect.bisect_left(stamps, r["ts"]), len(stamps) - 1))
     return {
-        "labels": [r["ts"] for r in rows],
+        "labels": [t[11:16] if hours <= 24 else f"{t[8:10]}/{t[5:7]} {t[11:16]}" for t in stamps],
         "soc":    [r["soc"] for r in rows],
         "pv":     [r["pv"]  for r in rows],
-        "ac_out": [float(r.get("total_out") or 0) if r.get("total_out") else (float(r.get("ac_out") or 0) + float(r.get("dc_out") or 0)) for r in rows],
+        "ac_out": [r["ac_out"] for r in rows],
         "rules":  rules, "summary": s,
         "period": label, "count": len(rows),
-        "degradation": load_degradation(),
     }
+
 
 # ================================================================
 # HTML
@@ -543,1131 +536,233 @@ HTML = r"""<!DOCTYPE html>
 <html lang="id">
 <head>
 <meta charset="UTF-8">
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Bluetti</title>
-<script src="/static/chart.min.js"></script>
-<script src="/static/hammer.min.js"></script>
-<script src="/static/zoom.min.js"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Bluetti rumah</title>
+<script src="/static/chart.min.js" defer></script>
+<script src="/static/hammer.min.js" defer></script>
+<script src="/static/zoom.min.js" defer></script>
 <style>
-.weather-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px}
-.weather-btn{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:12px 10px;cursor:pointer;transition:all 0.15s}
-.weather-main{display:flex;align-items:center;gap:10px;margin-bottom:8px}
-.weather-icon-big{font-size:34px;flex-shrink:0}
-.weather-info{flex:1}
-.weather-temp-row{font-size:16px;font-weight:700;color:#e2e8f0;line-height:1.2}
-.weather-irr-row{font-size:11px;color:#eab308;margin-top:2px}
-.weather-div{height:1px;background:#334155;margin-bottom:6px}
-.weather-kwh{font-size:12px;font-weight:700;color:#eab308;text-align:center}
-*{box-sizing:border-box;margin:0;padding:0}
-body{background:#0f172a;color:#e2e8f0;font-family:'JetBrains Mono',monospace;min-height:100vh}
-
-/* TAB NAV */
-.tab-nav{display:flex;border-bottom:1px solid #1e293b;background:#0f172a;position:sticky;top:0;z-index:10}
-.tab-btn{flex:1;padding:12px 0;font-family:'JetBrains Mono',monospace;font-size:13px;
-  background:none;border:none;color:#475569;cursor:pointer;letter-spacing:1px;
-  border-bottom:2px solid transparent;transition:all 0.15s}
-.tab-btn.active{color:#e2e8f0;border-bottom-color:#0ea5e9}
-
-.tab-content{display:none;padding:14px;padding-bottom:40px}
-.tab-content.active{display:block}
-
-/* STATUS */
-.status-card{background:#1e293b;border-radius:8px;padding:14px;margin-bottom:10px}
-.status-row{display:flex;justify-content:space-between;align-items:center;
-  padding:6px 0;border-bottom:1px solid #0f172a;font-size:13px}
-.status-row:last-child{border-bottom:none}
-.status-label{color:#ffffff;font-size:14px;font-weight:700;letter-spacing:1px}
-.status-value{font-weight:bold}
-.soc-bar{height:4px;background:#0f172a;border-radius:2px;margin-top:4px;overflow:hidden}
-.soc-fill{height:100%;border-radius:2px;transition:width 0.5s}
-
-/* TOMBOL */
-.btn-ac{width:100%;padding:14px;border-radius:8px;border:none;
-  font-family:'JetBrains Mono',monospace;font-size:14px;font-weight:bold;
-  cursor:pointer;margin-bottom:8px;letter-spacing:1px;transition:all 0.15s}
-.btn-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;width:100%}
-.btn-grid-item{padding:13px 6px;border-radius:8px;border:none;font-family:'JetBrains Mono',monospace;font-size:13px;font-weight:700;cursor:pointer;transition:all 0.15s}
-.btn-ac-grid{background:#1a3a1a;color:#4ade80;border:1px solid #16a34a}
-.btn-auto-grid{background:#1e293b;color:#94a3b8;border:1px solid #334155}
-.btn-sys-grid{background:#1e3a5f;color:#e0f2fe;border:1px solid #0ea5e9}
-.btn-log-grid{background:#1e293b;color:#94a3b8;border:1px solid #334155}
-.btn-pause{width:100%;padding:11px;border-radius:8px;border:1px solid #334155;
-  background:#1e293b;color:#94a3b8;font-family:'JetBrains Mono',monospace;
-  font-size:14px;font-weight:700;cursor:pointer;margin-bottom:6px;transition:all 0.15s}
-.btn-pause:hover{border-color:#0ea5e9;color:#e0f2fe}
-
-/* LOG */
-.log-box{background:#020617;border-radius:8px;padding:12px;margin-top:10px;
-  max-height:200px;overflow-y:auto;font-size:11px;line-height:1.7}
-.log-ts{color:#0ea5e9}
-.log-action{color:#22c55e}
-.log-detail{color:#64748b}
-
-/* SYSTEM POPUP */
-.sys-btn{width:100%;padding:11px;border-radius:8px;border:1px solid #334155;
-  background:#1e293b;color:#94a3b8;font-family:'JetBrains Mono',monospace;
-  font-size:14px;font-weight:700;cursor:pointer;margin-bottom:6px;letter-spacing:1px}
-.sys-btn:hover{border-color:#0ea5e9;color:#e0f2fe}
-.sys-row{display:flex;justify-content:space-between;padding:6px 0;
-  border-bottom:1px solid #0f172a;font-size:13px}
-.sys-row:last-child{border-bottom:none}
-.sys-label{color:#94a3b8}
-.reboot-btn{width:100%;padding:11px;border-radius:8px;border:none;
-  background:#7f1d1d;color:#fca5a5;font-family:'JetBrains Mono',monospace;
-  font-size:13px;font-weight:bold;cursor:pointer;margin-top:12px}
-.reboot-btn:hover{background:#991b1b}
-
-/* MODAL */
-.modal-bg{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.7);
-  z-index:100;align-items:center;justify-content:center}
-.modal-bg.show{display:flex}
-.modal{background:#1e293b;border-radius:12px;padding:20px;width:85%;max-width:320px;
-  border:1px solid #334155}
-.modal-title{font-size:13px;color:#94a3b8;margin-bottom:12px;letter-spacing:1px}
-.modal-info{font-size:14px;margin-bottom:16px;color:#e2e8f0}
-.modal-btns{display:flex;gap:8px}
-.modal-cancel{flex:1;padding:10px;border-radius:6px;border:1px solid #334155;
-  background:#0f172a;color:#94a3b8;font-family:'JetBrains Mono',monospace;cursor:pointer}
-.modal-confirm{flex:1;padding:10px;border-radius:6px;border:none;
-  font-family:'JetBrains Mono',monospace;font-weight:bold;cursor:pointer}
-
-/* CHART TAB */
-.period-row{display:flex;gap:8px;margin-bottom:6px}
-.btn-period{flex:1;padding:8px 0;border:1px solid #334155;background:#1e293b;
-  color:#94a3b8;border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:11px;padding:6px 0;cursor:pointer}
-.btn-period.active{background:#0f4c75;border-color:#0ea5e9;color:#e0f2fe;font-weight:bold}
-.filter-row{display:flex;gap:12px;margin-bottom:14px;flex-wrap:wrap;justify-content:center}
-.filter-item{display:flex;align-items:center;gap:6px;cursor:pointer;font-size:11px}
-.filter-box{width:14px;height:14px;border-radius:3px;border:2px solid;
-  display:flex;align-items:center;justify-content:center;font-size:10px}
-.filter-box.checked::after{content:'✓';font-weight:bold}
-.chart-wrap{background:#1e293b;border-radius:8px;padding:14px;margin-bottom:10px}
-.zoom-hint{font-size:10px;color:#475569;text-align:right;margin-bottom:6px}
-.summary{background:#1e293b;border-radius:8px;padding:14px 16px}
-.summary-title{font-size:11px;color:#64748b;letter-spacing:2px;margin-bottom:12px}
-.summary-row{display:flex;justify-content:space-between;align-items:center;
-  padding:7px 0;border-bottom:1px solid #0f172a;font-size:13px}
-.summary-row:last-child{border-bottom:none}
-.summary-label{color:#64748b}
-.summary-value{font-weight:bold}
-.surplus{color:#22c55e}.deficit{color:#ef4444}
-.divider{border:none;border-top:1px solid #0f172a;margin:10px 0}
-.health-card{background:#1e293b;border-radius:8px;padding:14px 16px;margin-top:10px}
-.health-title{font-size:11px;color:#94a3b8;letter-spacing:2px;margin-bottom:12px}
-.health-row{display:flex;justify-content:space-between;align-items:center;
-  padding:7px 0;border-bottom:1px solid #0f172a;font-size:13px}
-.health-row:last-child{border-bottom:none}
-.health-label{color:#ffffff}
-.health-note{font-size:10px;color:#94a3b8;margin-top:8px;line-height:1.5}
-.reset-btn{display:block;width:100%;margin-top:10px;padding:8px;
-  background:#1e293b;border:1px solid #334155;color:#94a3b8;
-  border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:12px;cursor:pointer}
-
-/* COLORS */
-.green{color:#22c55e}.red{color:#ef4444}.yellow{color:#eab308}
-.dim{color:#475569}.cyan{color:#0ea5e9}
+/* Warna = arti: kuning matahari, hijau baterai, biru beban rumah. Merah hanya untuk masalah. */
+:root{color-scheme:light dark;
+ --bg:#f3f4f1;--card:#fff;--line:#dcdfd8;--ink:#1c211d;--dim:#5c665e;
+ --sun:#a86400;--bat:#1f7a4d;--load:#2b62a8;--bad:#b3261e;--track:#e4e7e0;--btn:#1f7a4d;--btnink:#fff}
+@media (prefers-color-scheme:dark){:root{
+ --bg:#121512;--card:#1b1f1b;--line:#303630;--ink:#e9ece7;--dim:#a0aaa1;
+ --sun:#efb040;--bat:#5cc48c;--load:#7fb0ee;--bad:#ff8a80;--track:#2b312b;--btn:#5cc48c;--btnink:#0d1a12}}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1120px;margin:0 auto;padding:16px 16px 40px;display:grid;gap:14px}
+header{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
+h1{font-size:18px}h2{font-size:15px;margin-bottom:10px}
+.dim{color:var(--dim)}.bad{color:var(--bad)}small{font-size:13px}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;min-width:0}
+#warn{border-color:var(--bad);color:var(--bad);font-weight:600}
+[hidden]{display:none!important}
+.soc{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+.soc b{font-size:60px;line-height:1;letter-spacing:-2px}
+.bar{position:relative;height:12px;border-radius:6px;background:var(--track);margin:14px 0 4px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--bat);transition:width .4s}
+.bar u{position:absolute;left:40%;top:0;bottom:0;width:2px;background:var(--ink);opacity:.55}
+.mark{position:relative;height:18px;font-size:12px;color:var(--dim)}.mark span{position:absolute;left:40%;transform:translateX(-50%);white-space:nowrap}
+.flow{display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid var(--line);margin-top:12px;padding-top:12px;gap:8px}
+.flow div{min-width:0}.flow span{display:block;font-size:13px;color:var(--dim)}.flow b{font-size:19px;white-space:nowrap}
+.sun{color:var(--sun)}.bat{color:var(--bat)}.load{color:var(--load)}
+button{font:inherit;font-weight:600;min-height:44px;padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
+button:hover{border-color:var(--dim)}button:focus-visible,summary:focus-visible{outline:2px solid var(--load);outline-offset:2px}
+button:disabled{opacity:.55;cursor:default}
+button.main{background:var(--btn);color:var(--btnink);border-color:var(--btn)}
+button.danger{color:var(--bad);border-color:var(--bad)}
+.ctl{display:grid;grid-template-columns:1fr 1fr;gap:14px 16px;align-items:center}
+.ctl p{min-width:0}.ctl button{width:100%}.ctl strong{display:block}
+.seg{display:flex;gap:6px;flex-wrap:wrap}@media (max-width:899px){#perseg{width:100%}#perseg button{padding:6px 2px}}.seg button{flex:1;padding:6px 8px;white-space:nowrap}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--card);border-color:var(--ink)}
+.head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}.head h2{margin:0}
+.cv{position:relative;height:330px}.cv canvas{touch-action:pan-y!important}
+#cmsg{position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:var(--dim)}
+.leg{display:flex;gap:4px 8px;flex-wrap:wrap;margin-top:6px}
+.leg button{border:0;background:none;padding:4px 8px;font-size:14px}.leg button[aria-pressed=false]{opacity:.5;text-decoration:line-through}
+.leg i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:6px;background:currentColor}
+dl{display:grid;grid-template-columns:1fr auto;gap:7px 14px}dt{color:var(--dim)}dd{margin:0;font-weight:600;text-align:right}
+.note{margin-top:12px;font-size:14px;color:var(--dim)}
+.hrs{display:flex;align-items:flex-end;gap:3px;height:84px;margin-top:12px}
+.hrs div{flex:1;background:var(--sun);border-radius:2px 2px 0 0;min-height:2px}.hrs .past{opacity:.35}
+.hl{display:flex;justify-content:space-between;font-size:12px;color:var(--dim);margin-top:4px}
+details{border-top:1px solid var(--line);padding:4px 0}details:first-of-type{border-top:0}
+summary{cursor:pointer;font-weight:600;padding:10px 0;min-height:44px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.55 ui-monospace,Menlo,Consolas,monospace;max-height:320px;overflow:auto;padding-bottom:8px}
+dialog{margin:auto;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);padding:20px;width:min(92vw,360px)}
+dialog::backdrop{background:rgb(0 0 0/.5)}dialog p{margin:8px 0 18px}dialog div{display:flex;gap:10px}dialog button{flex:1}
+@media (min-width:900px){main{grid-template-columns:minmax(0,5fr) minmax(0,7fr);align-items:start}
+ header,#warn{grid-column:1/-1}.col{display:grid;gap:14px}.cv{height:400px}}
+@media (max-width:899px){.col{display:contents}#s-now{order:1}#s-ctl{order:2}#s-chart{order:3}#s-sun{order:4}#s-health{order:5}#s-more{order:6}header{order:-2}#warn{order:-1}}
+@media (max-width:420px){.flow{grid-template-columns:1fr 1fr}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
 <body>
+<main>
+<header><h1>Bluetti rumah</h1><small class="dim" id="upd">Menghubungi Pi…</small></header>
+<section id="warn" role="alert" hidden></section>
 
-<!-- TAB NAV -->
-<div class="tab-nav">
-  <button class="tab-btn active" onclick="switchTab('control',this)">⚡ CONTROL</button>
-  <button class="tab-btn" onclick="switchTab('chart',this)">📊 CHART</button>
+<div class="col">
+<section id="s-now">
+  <div class="soc"><b id="soc">--%</b><span id="state" class="dim">Memuat data baterai…</span></div>
+  <div class="bar"><i id="socbar" style="width:0"></i><u></u></div>
+  <div class="mark"><span>AC mati di 40%</span></div>
+  <div class="flow">
+    <div><span>Panel surya</span><b class="sun" id="pv">--</b></div>
+    <div><span>Beban AC</span><b class="load" id="ac">--</b></div>
+    <div><span>Beban DC</span><b class="load" id="dc">--</b></div>
+    <div><span>PLN</span><b id="grid">--</b></div>
+  </div>
+</section>
+
+<section id="s-ctl"><div class="ctl">
+  <p><strong id="acst">Keluaran AC</strong><small class="dim" id="rule">Aturan terakhir: --</small></p>
+  <button id="b-ac" disabled>Memuat…</button>
+  <p><strong id="autost">Otomasi</strong><small class="dim" id="autonote">Mengatur AC sesuai baterai dan PLN</small></p>
+  <button id="b-auto" disabled>Memuat…</button>
+</div><p class="note" id="actmsg" role="status" hidden></p></section>
+
+<section id="s-sun">
+  <div class="head"><h2>Perkiraan matahari</h2><div class="seg" id="dayseg"><button data-d="today" aria-pressed="true">Hari ini</button><button data-d="tomorrow" aria-pressed="false">Besok</button></div></div>
+  <p id="suntxt" class="dim">Memuat prakiraan…</p>
+  <div class="hrs" id="hrs"></div><div class="hl"><span>06:00</span><span>12:00</span><span>17:00</span></div>
+</section>
 </div>
 
-<!-- ══════════════ TAB CONTROL ══════════════ -->
-<div id="tab-control" class="tab-content active">
+<div class="col">
+<section id="s-chart">
+  <div class="head"><h2>Riwayat baterai dan daya</h2>
+  <div class="seg" id="perseg"><button data-h="6" aria-pressed="false">6 jam</button><button data-h="24" aria-pressed="true">1 hari</button><button data-h="168" aria-pressed="false">7 hari</button><button data-h="720" aria-pressed="false">30 hari</button></div></div>
+  <div class="cv"><canvas id="cv" role="img" aria-label="Grafik persen baterai, daya panel, dan beban"></canvas><div id="cmsg">Memuat grafik…</div></div>
+  <div class="leg" id="leg"><button class="bat" data-i="0" aria-pressed="true"><i></i>Baterai</button><button class="sun" data-i="1" aria-pressed="true"><i></i>Panel</button><button class="load" data-i="2" aria-pressed="true"><i></i>Beban</button><button id="b-zoom" class="dim" hidden>Kembalikan zoom</button></div>
+  <p class="note" id="sum"></p>
+</section>
 
-  <!-- STATUS -->
-  <!-- WEATHER -->
-  <div id="weather-card" style="display:none;margin-bottom:10px">
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-      <div class="weather-btn" onclick="showForecast('today')">
-        <div style="font-size:9px;color:#64748b;font-weight:700;letter-spacing:1.5px;margin-bottom:6px;text-align:center">TODAY</div>
-        <div class="weather-main">
-          <div class="weather-icon-big" id="w-today-icon">--</div>
-          <div class="weather-info">
-            <div class="weather-temp-row" id="w-today-temp">--°C</div>
-            <div class="weather-irr-row" id="w-today-irr">⚡ --</div>
-          </div>
-        </div>
-        <div class="weather-div"></div>
-        <div class="weather-kwh" id="w-today">--</div>
-      </div>
-      <div class="weather-btn" onclick="showForecast('tomorrow')">
-        <div style="font-size:9px;color:#64748b;font-weight:700;letter-spacing:1.5px;margin-bottom:6px;text-align:center">TOMORROW</div>
-        <div class="weather-main">
-          <div class="weather-icon-big" id="w-tmr-icon">--</div>
-          <div class="weather-info">
-            <div class="weather-temp-row" id="w-tmr-temp">--°C</div>
-            <div class="weather-irr-row" id="w-tmr-irr">⚡ --</div>
-          </div>
-        </div>
-        <div class="weather-div"></div>
-        <div class="weather-kwh" id="w-tomorrow">--</div>
-      </div>
-    </div>
-  </div>
+<section id="s-health">
+  <h2>Kesehatan baterai</h2>
+  <dl id="health"><dt>Memuat pengukuran…</dt><dd></dd></dl>
+  <p class="note" id="hnote"></p>
+</section>
 
-  <div class="status-card" id="status-card">
-    <div class="status-row">
-      <span class="status-label">TIME</span>
-      <span class="status-value cyan" id="s-time">--</span>
-    </div>
-    <div class="status-row">
-      <span class="status-label">SOC</span>
-      <div style="display:flex;align-items:center;gap:8px;justify-content:flex-end">
-        <div class="soc-bar" style="width:80px;margin-top:0"><div class="soc-fill" id="s-soc-bar" style="width:0%"></div></div>
-        <span class="status-value" id="s-soc">--%</span>
-      </div>
-    </div>
-    <div class="status-row">
-      <span class="status-label">BAT TREND</span>
-      <span class="status-value" id="s-bat-trend">--</span>
-    </div>
-    <div class="status-row">
-      <span class="status-label">TIME REM</span>
-      <span class="status-value" id="s-timerem">--</span>
-    </div>
-
-    <div class="status-row">
-      <span class="status-label">PV</span>
-      <span class="status-value" id="s-pv">--W</span>
-    </div>
-    <div class="status-row">
-      <span class="status-label">SOLAR EFF</span>
-      <span class="status-value" id="s-solar-eff">--</span>
-    </div>
-    <div class="status-row">
-      <span class="status-label">LOAD</span>
-      <span class="status-value" id="s-load">--W</span>
-    </div>
-    <div class="status-row">
-      <span class="status-label">NET</span>
-      <span class="status-value" id="s-net">--</span>
-    </div>
-    <div class="status-row">
-      <span class="status-label">GRID</span>
-      <span class="status-value" id="s-grid">--V</span>
-    </div>
-    <div class="status-row">
-      <span class="status-label">AC</span>
-      <span class="status-value" id="s-ac">--</span>
-    </div>
-
-    <div class="status-row">
-      <span class="status-label">UPDATE</span>
-      <span class="status-value" id="s-update">--</span>
-    </div>
-    <div class="status-row">
-      <span class="status-label">BLUETTI CONN</span>
-      <span class="status-value" id="s-bt">--</span>
-    </div>
-    <div class="status-row">
-      <span class="status-label">LAST RULE</span>
-      <span class="status-value dim" id="s-rule">--</span>
-    </div>
-  </div>
-
-  <!-- 2x2 GRID TOMBOL -->
-  <div class="btn-grid">
-    <button class="btn-grid-item btn-ac-grid" id="btn-ac" onclick="const on=document.getElementById('s-ac').textContent==='ON';if(confirm(on?'Turn AC OFF?':'Turn AC ON?'))fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({type:'ac',value:on?'OFF':'ON'})}).then(()=>setTimeout(fetchStatus,1000))">--</button>
-    <button class="btn-grid-item btn-auto-grid" id="btn-auto" onclick="const p=window._autoPaused;if(confirm(p?'Resume automation?':'Pause automation?'))fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({type:p?'resume':'pause'})}).then(()=>setTimeout(fetchStatus,1000))">⏸ Pause</button>
-    <button class="btn-grid-item btn-sys-grid" onclick="showSystemPopup()">🖥️ System</button>
-    <button class="btn-grid-item btn-log-grid" onclick="toggleLog()">📋 Log</button>
-  </div>
-
-
+<section id="s-more">
+  <details id="d-log"><summary>Log otomasi</summary><pre id="log">Memuat log…</pre></details>
+  <details id="d-sys"><summary>Kondisi Raspberry Pi</summary><dl id="sys"><dt>Membaca kondisi Pi…</dt><dd></dd></dl><p style="margin:14px 0 6px"><button class="danger" id="b-reboot">Reboot Pi</button></p></details>
+</section>
 </div>
+</main>
 
-<!-- ══════════════ TAB CHART ══════════════ -->
-<div id="tab-chart" class="tab-content">
-
-  <!-- Toggle button selalu di atas -->
-  <button id="btn-chart-toggle" onclick="window._flowMode?window.showFlowView():window.showGraphView()" style="display:block;width:100%;padding:12px;margin-bottom:10px;border-radius:8px;border:1px solid #0ea5e9;background:#0f4c75;color:#e0f2fe;font-family:'JetBrains Mono',monospace;font-size:13px;font-weight:bold;cursor:pointer">📊 Graph &amp; History</button>
-
-  <div id="flow-view">
-    <canvas id="flowCv" style="display:block;width:100%;background:#0f172a;border-radius:12px"></canvas>
-  <div class="health-card" style="margin-top:4px;margin-bottom:60px">
-    <div class="health-title">🔋 BATTERY HEALTH</div>
-    <div id="health-content">
-      <div class="health-note">Loading data...</div>
-    </div>
-  </div>
-  </div>
-
-  <div id="graph-view" style="display:none">
-  <div class="period-row">
-    <button class="btn-period" onclick="loadChart(1,'1H',this)">1H</button>
-    <button class="btn-period active" onclick="loadChart(24,'1D',this)">1D</button>
-    <button class="btn-period" onclick="loadChart(168,'7D',this)">7D</button>
-    <button class="btn-period" onclick="loadChart(720,'1M',this)">1M</button>
-  </div>
-
-  <div class="filter-row">
-    <label class="filter-item" onclick="toggleFilter('soc')">
-      <div class="filter-box checked" id="box-soc" style="border-color:#3b82f6;color:#3b82f6;background:#1e3a5f"></div>
-      <span style="color:#3b82f6">SOC %</span>
-    </label>
-    <label class="filter-item" onclick="toggleFilter('pv')">
-      <div class="filter-box checked" id="box-pv" style="border-color:#eab308;color:#eab308;background:#1a1a00"></div>
-      <span style="color:#eab308">PV W</span>
-    </label>
-    <label class="filter-item" onclick="toggleFilter('acout')">
-      <div class="filter-box checked" id="box-acout" style="border-color:#ef4444;color:#ef4444;background:#2d0000"></div>
-      <span style="color:#ef4444">TOTAL OUT W</span>
-    </label>
-  </div>
-
-  <div class="chart-wrap">
-    <div class="zoom-hint">pinch = zoom · drag = geser</div>
-    <div id="chart-wrap" style="position:relative"><canvas id="mainChart" height="260"></canvas>
-    <div id="custom-tooltip" style="display:none;position:absolute;background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px;pointer-events:none;z-index:100;min-width:160px">
-      <div id="ct-title" style="font-size:11px;color:#94a3b8;margin-bottom:6px;font-family:'JetBrains Mono',monospace"></div>
-      <div id="ct-body" style="font-size:12px;color:#e2e8f0;font-family:'JetBrains Mono',monospace;line-height:1.8"></div>
-    </div></div>
-    <div id="custom-tooltip" style="display:none;position:absolute;background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px;pointer-events:none;z-index:100;min-width:160px">
-      <div id="ct-title" style="font-size:11px;color:#94a3b8;margin-bottom:6px;font-family:'JetBrains Mono',monospace"></div>
-      <div id="ct-body" style="font-size:12px;color:#e2e8f0;font-family:'JetBrains Mono',monospace;line-height:1.8"></div>
-    </div>
-  </div>
-
-  <div class="summary">
-    <div class="summary-title" id="sum-title">ENERGY SUMMARY — 1D</div>
-    <div class="summary-row">
-      <span class="summary-label">☀️  PV generated</span>
-      <span class="summary-value" id="sum-pv">—</span>
-    </div>
-    <div class="summary-row">
-      <span class="summary-label">⚡   Consumption</span>
-      <span class="summary-value" id="sum-load">—</span>
-    </div>
-    <hr class="divider">
-    <div class="summary-row">
-      <span class="summary-label">📊  Difference</span>
-      <span class="summary-value" id="sum-diff">—</span>
-    </div>
-  </div>
-
-  <button class="reset-btn" onclick="resetZoom()">↺ Reset zoom</button>
-
-
-
-</div>
-</div>
-
-<!-- LOG MODAL -->
-<div class="modal-bg" id="log-modal">
-  <div class="modal" style="max-height:80vh;overflow-y:auto;width:92%">
-    <div class="modal-title">📋 LOG</div>
-    <div class="log-box" id="log-box" style="max-height:60vh;overflow-y:auto;margin:10px 0">
-      <span class="dim">Loading log...</span>
-    </div>
-    <button class="modal-cancel" style="width:100%;margin-top:8px" onclick="closeLogModal()">Close</button>
-  </div>
-</div>
-
-<!-- FORECAST MODAL -->
-<div class="modal-bg" id="fc-modal">
-  <div class="modal" style="border-radius:16px 16px 0 0;max-height:70vh;overflow-y:auto;padding:16px">
-    <div class="modal-title" id="fc-title" style="text-align:center;margin-bottom:12px">FORECAST</div>
-    <div id="fc-content"></div>
-    <button class="modal-cancel" style="width:100%;margin-top:10px" onclick="document.getElementById('fc-modal').classList.remove('show')">Close</button>
-  </div>
-</div>
-
-<!-- ══════════════ MODAL ══════════════ -->
-<div class="modal-bg" id="modal">
-  <div class="modal">
-    <div class="modal-title" id="modal-title">KONFIRMASI</div>
-    <div class="modal-info" id="modal-info"></div>
-    <div class="modal-btns">
-      <button class="modal-cancel" onclick="closeModal()">Batal</button>
-      <button class="modal-confirm" id="modal-confirm" onclick="doConfirm()">Ya</button>
-    </div>
-  </div>
-</div>
-
-<!-- SYSTEM POPUP -->
-<div class="modal-bg" id="sys-modal">
-  <div class="modal">
-    <div class="modal-title">🖥️ SYSTEM STATUS</div>
-    <div id="sys-content">
-      <div class="sys-row"><span class="sys-label">CPU</span><span id="sys-cpu">--</span></div>
-      <div class="sys-row"><span class="sys-label">TEMP</span><span id="sys-temp">--</span></div>
-      <div class="sys-row"><span class="sys-label">RAM</span><span id="sys-ram">--</span></div>
-      <div class="sys-row"><span class="sys-label">DISK</span><span id="sys-disk">--</span></div>
-      <div class="sys-row"><span class="sys-label">UPTIME</span><span id="sys-uptime">--</span></div>
-    </div>
-    <button class="reboot-btn" onclick="confirmReboot()">⟳ Reboot Pi</button>
-    <div class="modal-btns" style="margin-top:8px">
-      <button class="modal-cancel" style="flex:unset;width:100%" onclick="closeSysModal()">Close</button>
-    </div>
-  </div>
-</div>
+<dialog id="dlg"><h2 id="dt"></h2><p id="dp"></p><div><button id="dn">Batal</button><button id="dy" class="main"></button></div></dialog>
 
 <script>
-// ── TAB ──────────────────────────────────────────────────────────
-function switchTab(name, btn) {
-  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-  document.querySelectorAll('.tab-content').forEach(t => t.classList.remove('active'));
-  btn.classList.add('active');
-  document.getElementById('tab-'+name).classList.add('active');
-  if (name === 'chart') { if(!window._fOK){window.initFlow();window._fOK=true;} }
+const $=id=>document.getElementById(id), css=v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const nf=(v,d=0)=>v==null?'--':Number(v).toLocaleString('id-ID',{minimumFractionDigits:d,maximumFractionDigits:d});
+const W=v=>v==null?'--':nf(v)+' W';
+const dur=t=>t.replace(/[↑↓]/g,'').trim().replace(/(\d)([dhm])\b/g,(_,n,u)=>n+{d:' hari',h:' jam',m:' menit'}[u]);
+const CUACA={'☀️':'cerah','🌙':'malam cerah','🌤️':'cerah berawan','⛅':'berawan','🌧️':'hujan','⛈️':'hujan petir'};
+let S=null, day='today', waitAc=null, chart=null, rules=[], hours=24, req=0;
+
+function ask(t,p,y,danger){return new Promise(ok=>{$('dt').textContent=t;$('dp').textContent=p;$('dy').textContent=y;
+  $('dy').className=danger?'danger':'main';const d=$('dlg');d.returnValue='';
+  $('dy').onclick=()=>d.close('y');$('dn').onclick=()=>d.close('');d.onclose=()=>ok(d.returnValue==='y');d.showModal();});}
+const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})}).then(r=>{if(!r.ok)throw 0;});
+function msg(t,bad){const m=$('actmsg');m.hidden=!t;m.textContent=t||'';m.classList.toggle('bad',!!bad);}
+function rows(el,list){el.replaceChildren(...list.flatMap(([a,b])=>{const t=document.createElement('dt'),d=document.createElement('dd');t.textContent=a;d.textContent=b;return[t,d];}));}
+
+async function poll(){
+  try{const r=await fetch('/api/status',{signal:AbortSignal.timeout(12000)});if(!r.ok)throw 0;S=await r.json();draw();}
+  catch(e){$('upd').textContent='Pi tidak menjawab';warn('Pi tidak menjawab. Angka di bawah mungkin sudah lama. Halaman mencoba lagi sendiri.');}
+  setTimeout(poll,5000);
+}
+function warn(t){$('warn').hidden=!t;$('warn').textContent=t||'';}
+function draw(){
+  const s=S,out=(s.ac_out||0)+(s.dc_out||0),net=(s.pv||0)-out;
+  $('upd').textContent='Diperbarui '+s.time;
+  warn(!s.fresh?'Data dari Bluetti berhenti masuk. Watchdog di Pi akan menyambungkan ulang dalam beberapa menit.':!s.auto_active?'Layanan otomasi mati. AC tidak diatur otomatis.':'');
+  $('soc').textContent=s.soc==null?'--%':nf(s.soc)+'%';
+  $('soc').className=s.soc!=null&&s.soc<=40?'bad':'';
+  $('socbar').style.width=(s.soc||0)+'%';
+  const rem=s.time_rem&&s.time_rem!=='--'?dur(s.time_rem):'';
+  $('state').textContent=net>10?'Mengisi '+W(net)+(rem?', penuh sekitar '+rem+' lagi':''):net<-10?'Terpakai '+W(-net)+(rem?', sisa sekitar '+rem:''):'Diam, tidak mengisi dan tidak terpakai';
+  $('pv').textContent=W(s.pv);$('ac').textContent=s.ac_on==='ON'?W(s.ac_out):'Mati';$('dc').textContent=s.dc_on==='ON'?W(s.dc_out):'Mati';
+  $('grid').textContent=s.grid_v==null?'--':s.grid_v<50?'Padam':nf(s.grid_v)+' V';$('grid').className=s.grid_v!=null&&s.grid_v<50?'bad':'';
+  const on=s.ac_on==='ON',known=on||s.ac_on==='OFF';
+  $('acst').textContent='Keluaran AC '+(known?(on?'menyala':'mati'):'belum terbaca');
+  $('rule').textContent='Aturan terakhir: '+s.last_rule;
+  if(waitAc){if(s.ac_on===waitAc.v){msg('AC sudah '+(on?'menyala.':'mati.'));waitAc=null;}
+    else if(Date.now()>waitAc.t){msg('Bluetti belum mengikuti perintah. Coba lagi, atau cek sambungan Bluetooth di log.',true);waitAc=null;}}
+  $('b-ac').disabled=!known||!!waitAc;$('b-ac').textContent=waitAc?'Mengirim…':on?'Matikan AC':'Nyalakan AC';$('b-ac').className=on?'':'main';
+  $('autost').textContent=!s.auto_active?'Otomasi mati':s.auto_paused?'Otomasi dijeda':'Otomasi berjalan';
+  $('autonote').textContent=s.auto_paused?'AC tidak diatur, termasuk batas 40%':'Mengatur AC sesuai baterai dan PLN';
+  $('b-auto').disabled=false;$('b-auto').textContent=s.auto_paused?'Lanjutkan':'Jeda otomasi';
+  sun();health();
+  const l=$('log'),b=l.scrollHeight-l.scrollTop-l.clientHeight<30;l.textContent=(s.log||[]).join('\n')||'Log masih kosong.';if(b)l.scrollTop=l.scrollHeight;
+}
+function sun(){
+  const w=S.weather;if(!w){$('suntxt').textContent='Prakiraan cuaca belum bisa diambil. Dicoba lagi otomatis.';$('hrs').replaceChildren();return;}
+  const t=day==='today',d=w[day],c=CUACA[d.icon]||'';
+  $('suntxt').textContent=t?`Masuk ${nf(S.pv_today,1)} kWh dari perkiraan ${nf(d.pv_est,1)} kWh.`+(d.rem_kwh>0?` Sisa sekitar ${nf(d.rem_kwh,1)} kWh.`:'')+` Sekarang ${c}, ${nf(d.temp,1)}°C.`
+    :`Perkiraan ${nf(d.pv_est,1)} kWh, ${c}, suhu tertinggi ${nf(d.temp,1)}°C.`;
+  const h=(t?w.irr_today:w.irr_tomorrow).filter(x=>x.h>=6&&x.h<=17),now=new Date().getHours();
+  $('hrs').replaceChildren(...h.map(x=>{const e=document.createElement('div');e.style.height=Math.min(100,x.irr/10)+'%';e.title=`${x.h}:00, ${nf(x.irr)} W/m², ${CUACA[x.icon]||''}`;if(t&&x.h<now)e.className='past';return e;}));
+}
+function health(){
+  const g=S.degradation,c=S.calibration_days;
+  const L=[];
+  if(g)L.push(['Kapasitas terukur',nf(g.last_wh)+' Wh'],['Dibanding baru (2.048 Wh)',nf(g.last_wh/20.48)+'%'],['Tanggal ukur',g.last_date.slice(0,10).split('-').reverse().join('-')]);
+  L.push(['Terakhir penuh (kalibrasi)',c==null?'belum tercatat':c===0?'hari ini':c+' hari lalu']);
+  rows($('health'),L);
+  $('hnote').textContent=(c!=null&&c>=4?'Sudah '+c+' hari tidak penuh, jadi angka persen bisa terbaca lebih tinggi dari isi sebenarnya. ':'')
+    +'Kapasitas diukur dari listrik yang keluar, belum ditambah rugi inverter. Ukuran baru muncul bila AC menyala minimal 25 menit tanpa matahari.';
 }
 
-// ── STATUS FETCH ─────────────────────────────────────────────────
-let currentAcOn = '--';
-let pendingAction = null;
+$('dayseg').onclick=e=>{const b=e.target.closest('button');if(!b)return;day=b.dataset.d;press($('dayseg'),b);if(S)sun();};
+function press(box,b){box.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));}
+$('b-ac').onclick=async()=>{const v=S.ac_on==='ON'?'OFF':'ON';
+  if(!await ask(v==='ON'?'Nyalakan AC?':'Matikan AC?',v==='ON'?'Beban rumah akan memakai baterai.':'Beban yang memakai baterai akan terputus dari Bluetti.',v==='ON'?'Nyalakan':'Matikan',v==='OFF'))return;
+  try{await post('/api/action',{type:'ac',value:v});waitAc={v,t:Date.now()+20000};msg('Perintah dikirim, menunggu Bluetti…');draw();}catch(e){msg('Perintah gagal dikirim ke Pi.',true);}};
+$('b-auto').onclick=async()=>{const p=S.auto_paused;
+  if(!await ask(p?'Lanjutkan otomasi?':'Jeda otomasi?',p?'AC kembali diatur otomatis.':'Semua aturan berhenti, termasuk mematikan AC di 40%.',p?'Lanjutkan':'Jeda',!p))return;
+  try{await post('/api/action',{type:p?'resume':'pause'});S.auto_paused=!p;msg('');draw();}catch(e){msg('Perintah gagal dikirim ke Pi.',true);}};
+$('b-reboot').onclick=async()=>{if(!await ask('Reboot Pi?','Otomasi dan halaman ini berhenti sekitar 1 menit.','Reboot',true))return;
+  try{await post('/api/reboot');warn('Pi sedang reboot. Halaman tersambung lagi sendiri.');}catch(e){warn('Perintah reboot gagal dikirim.');}};
+let st=null;async function sys(){try{const d=await(await fetch('/api/system')).json();
+  rows($('sys'),[['CPU',nf(d.cpu)+'%'],['Suhu',nf(d.temp,1)+'°C'],['Memori',`${d.ram_used} dari ${d.ram_total} MB`],['Kartu SD',`${nf(d.disk_used,1)} dari ${nf(d.disk_total,1)} GB`],['Menyala',dur(d.uptime)]]);}
+  catch(e){rows($('sys'),[['Kondisi Pi gagal dibaca, dicoba lagi',''] ]);}}
+$('d-sys').ontoggle=e=>{clearInterval(st);if(e.target.open){sys();st=setInterval(sys,5000);}};
+$('d-log').ontoggle=()=>{$('log').scrollTop=1e9;};
 
-async function fetchStatus() {
-  try {
-    const r = await fetch('/api/status');
-    const d = await r.json();
-    applyStatus(d);
-  } catch(e) {}
+const marks={id:'marks',afterDatasetsDraw(c){const a=c.chartArea,x=c.scales.x,k=c.ctx;k.save();k.strokeStyle=k.fillStyle=css('--dim');k.font='11px system-ui';k.textAlign='center';let last=-99;
+  for(const r of rules){if(r.i<x.min||r.i>x.max)continue;const p=x.getPixelForValue(r.i);k.globalAlpha=.45;k.setLineDash([3,3]);k.beginPath();k.moveTo(p,a.top);k.lineTo(p,a.bottom);k.stroke();
+    if(p-last>24){k.globalAlpha=1;k.fillText(r.rule,p,a.top-5);last=p;}}k.restore();}};
+async function load(){
+  const id=++req,m=$('cmsg');m.hidden=false;m.textContent='Memuat grafik…';
+  try{const r=await fetch('/api/chart?hours='+hours,{signal:AbortSignal.timeout(30000)});const d=await r.json();if(id!==req)return;
+    if(!d.labels.length){if(chart){chart.destroy();chart=null;}m.textContent='Belum ada data di rentang ini. Pencatat menulis tiap menit.';$('sum').textContent='';return;}
+    m.hidden=true;rules=hours<=24?d.rules:[];build(d);const q=d.summary;
+    $('sum').textContent=`Panel ${nf(q.pv,1)} kWh, terpakai ${nf(q.load,1)} kWh. `+(q.diff>=0?`Selisih ${nf(q.diff,1)} kWh tersimpan di baterai atau hilang sebagai rugi alat.`:`Kekurangan ${nf(-q.diff,1)} kWh diambil dari baterai.`);
+  }catch(e){if(id===req){m.hidden=false;m.textContent='Grafik gagal dimuat. Pilih rentang lagi untuk mencoba ulang.';}}
 }
-
-function applyStatus(d) {
-  currentAcOn = d.ac_on || '--';
-
-  // TIME
-  document.getElementById('s-time').textContent = d.time;
-
-  // SOC
-  const soc = d.soc !== null ? d.soc : null;
-  const socEl = document.getElementById('s-soc');
-  const barEl = document.getElementById('s-soc-bar');
-  if (soc !== null) {
-    socEl.textContent = `${soc}%`;
-    socEl.className = 'status-value ' + (soc>50?'green':soc>30?'yellow':'red');
-    barEl.style.width = `${soc}%`;
-    barEl.style.background = soc>50?'#22c55e':soc>30?'#eab308':'#ef4444';
-  } else { socEl.textContent = '--%'; }
-
-  // TIME REM
-  const trEl = document.getElementById('s-timerem');
-  if (d.time_rem && d.time_rem !== '--') {
-    trEl.textContent = d.time_rem;
-    trEl.className = 'status-value ' + (d.time_rem_dir>0?'green':d.time_rem_dir<0?'red':'dim');
-  } else { trEl.textContent = '--'; trEl.className='status-value dim'; }
-
-  // PV, LOAD
-  document.getElementById('s-pv').textContent   = d.pv   !== null ? `${d.pv}W`    : '--W';
-  const totalOut = (d.ac_out||0) + (d.dc_out||0);
-  document.getElementById('s-load').textContent = `${totalOut}W`;
-
-  // NET = PV - LOAD
-  const netEl = document.getElementById('s-net');
-  if (d.pv !== null && d.ac_out !== null) {
-    const net = Math.round(d.pv - ((d.ac_out||0)+(d.dc_out||0)));
-    netEl.textContent = (net >= 0 ? '+' : '') + net + 'W';
-    netEl.className = 'status-value ' + (net > 0 ? 'green' : net < 0 ? 'red' : '');
-  } else { netEl.textContent = '--'; netEl.className = 'status-value'; }
-
-  // SOLAR EFF = PV actual vs forecast
-  const sefEl = document.getElementById('s-solar-eff');
-  if (d.forecast_irr && d.forecast_irr > 0 && d.pv !== null && d.pv > 0) {
-    const eff = Math.round((d.pv / (d.forecast_irr * 0.715)) * 100);
-    sefEl.textContent = eff + '% of fcst';
-    sefEl.className = 'status-value ' + (eff >= 70 ? 'green' : eff >= 40 ? 'yellow' : 'red');
-  } else { sefEl.textContent = '--'; sefEl.className = 'status-value dim'; }
-
-  // BAT TREND
-  if (window._lastSoc !== undefined && window._lastSocTime) {
-    const dt = (Date.now() - window._lastSocTime) / 60000;
-    if (dt > 0.5 && dt < 10) {
-      const trend = (d.soc - window._lastSoc) / dt;
-      const tStr = (trend >= 0 ? '↑ +' : '↓ ') + Math.abs(trend).toFixed(2) + '%/min';
-      const tEl = document.getElementById('s-bat-trend');
-      tEl.textContent = tStr;
-      tEl.className = 'status-value ' + (trend > 0.05 ? 'green' : trend < -0.05 ? 'red' : 'dim');
-    }
-  }
-  if (window._lastSoc !== d.soc) {
-    window._lastSoc = d.soc;
-    window._lastSocTime = Date.now();
-  }
-
-  // GRID
-  const gv = d.grid_v;
-  const gEl = document.getElementById('s-grid');
-  if (gv !== null) {
-    gEl.textContent = `${gv}V`;
-    gEl.className = 'status-value ' + (gv>=200?'green':gv>=50?'yellow':'red');
-  } else { gEl.textContent = '--V'; gEl.className='status-value dim'; }
-
-  // AC
-  const acEl = document.getElementById('s-ac');
-  acEl.textContent = d.ac_on || '--';
-  acEl.className = 'status-value ' + (d.ac_on==='ON'?'green':d.ac_on==='OFF'?'red':'dim');
-
-  // UPDATE gabungan
-  const updEl = document.getElementById('s-update');
-  updEl.innerHTML = d.fresh
-    ? `<span class="green">FRESH</span> · ${d.last_upd}`
-    : `<span class="red">STALE</span> · ${d.last_upd}`;
-
-  // BLUETTI CONN
-  const btEl = document.getElementById('s-bt');
-  btEl.textContent = d.bt_active ? `ACTIVE (${d.bt_uptime})` : 'INACTIVE';
-  btEl.className = 'status-value ' + (d.bt_active?'green':'red');
-
-  // LAST RULE + auto status
-  const ruleEl = document.getElementById('s-rule');
-  const autoStatus = d.auto_paused ? 'PAUSED' : d.auto_active ? 'ON' : 'OFF';
-  // Format: "A4 MORN OFF · 10:08 · ON"
-  const ruleRaw = d.last_rule || '--';
-  const ruleParts = ruleRaw.split(' ');
-  const ruleId   = ruleParts[0] || '';
-  const ruleName = ruleParts[1] || '';
-  const ruleTime = ruleParts[2] || '';
-  const ruleShort = ruleId && ruleName ? ruleId + ' ' + ruleName + ' · ' + ruleTime + ' · AUTO ' + autoStatus : '--';
-  ruleEl.textContent = ruleShort;
-  ruleEl.className = 'status-value dim';
-  window._autoPaused = d.auto_paused;
-  const ab=document.getElementById('btn-auto');
-  if(ab) ab.textContent=d.auto_paused?'▶ Resume Automation':'⏸ Pause Automation';
-
-
-
-  // WEATHER
-  const wCard = document.getElementById('weather-card');
-  if (d.weather) {
-    wCard.style.display = '';
-    const w = d.weather;
-    document.getElementById('w-today-icon').textContent = w.today.icon || '--';
-    document.getElementById('w-today-temp').textContent = w.today.temp !== null ? w.today.temp+'°C' : '--°C';
-    document.getElementById('w-today-irr').textContent = w.today.irr_now !== null ? '⚡ '+w.today.irr_now+' W/m²' : '⚡ --';
-    const remKwh = w.today.rem_kwh;
-    const absPct = d.absorbed_pct;
-    let todayStr;
-    if (remKwh !== null && remKwh !== undefined && remKwh > 0) {
-      // Siang: tampilkan sisa + absorbed
-      todayStr = '~'+remKwh+' kWh' + (absPct !== null && absPct !== undefined ? ' · '+absPct+'% ✓' : '');
-    } else if (absPct !== null && absPct !== undefined) {
-      // Malam/setelah 17:00: tampilkan total absorbed
-      const pvEst = w.today.pv_est;
-      const pvActual = pvEst ? Math.round(pvEst * absPct / 100 * 10) / 10 : null;
-      todayStr = (pvActual ? pvActual+' kWh' : '') + ' · '+absPct+'% ✓';
-    } else {
-      todayStr = w.today.pv_est !== null ? 'est. ~'+w.today.pv_est+' kWh' : '--';
-    }
-    document.getElementById('w-today').textContent = todayStr;
-    document.getElementById('w-tmr-icon').textContent = w.tomorrow.icon || '--';
-    document.getElementById('w-tmr-temp').textContent = w.tomorrow.temp !== null ? w.tomorrow.temp+'°C' : '--°C';
-    const tIrr = w.tomorrow.avg_irr; const tTrend = w.tomorrow.irr_trend || '';
-    document.getElementById('w-tmr-irr').textContent = tIrr !== null ? '⚡ '+tIrr+' W/m² '+tTrend : '⚡ --';
-    document.getElementById('w-tomorrow').textContent = w.tomorrow.pv_est !== null ? 'est. ~'+w.tomorrow.pv_est+' kWh' : '--';
-    window._weatherData = w;
-  } else {
-    wCard.style.display = 'none';
-  }
-
-  // AC BUTTON
-  const btn = document.getElementById('btn-ac');
-  if (d.ac_on === 'ON') {
-    btn.textContent = 'Turn AC OFF';
-    btn.style.cssText = 'background:#7f1d1d;color:#fca5a5;border:1px solid #991b1b';
-  } else if (d.ac_on === 'OFF') {
-    btn.textContent = 'Turn AC ON';
-    btn.style.cssText = 'background:#14532d;color:#86efac;border:1px solid #166534';
-  } else {
-    btn.textContent = 'AC --';
-    btn.style.cssText = 'background:#1e293b;color:#475569;border:1px solid #334155';
-  }
-
-  // LOG
-  if (d.log && d.log.length) {
-    const logBox = document.getElementById('log-box');
-    logBox.innerHTML = d.log.map(line => {
-      if (line.startsWith('['))
-        return `<div><span class="log-ts">${line.substring(0,10)}</span><span style="color:#e2e8f0">${line.substring(10)}</span></div>`;
-      if (line.trim().startsWith('→'))
-        return `<div class="log-action">${line}</div>`;
-      return `<div class="log-detail">${line}</div>`;
-    }).join('');
-    logBox.scrollTop = logBox.scrollHeight;
-  }
+function build(d){
+  const vis=[...$('leg').querySelectorAll('[data-i]')].map(b=>b.getAttribute('aria-pressed')==='true');
+  if(chart)chart.destroy();$('b-zoom').hidden=true;
+  const ds=(l,v,c,y,i)=>({label:l,data:v,borderColor:css(c),backgroundColor:css(c)+'22',fill:i<2,borderWidth:2,pointRadius:0,tension:.15,yAxisID:y,hidden:!vis[i]});
+  const tk={color:css('--dim'),font:{size:12}},gr={color:css('--line')};
+  chart=new Chart($('cv'),{type:'line',plugins:[marks],data:{labels:d.labels,datasets:[ds('Baterai',d.soc,'--bat','p',0),ds('Panel',d.pv,'--sun','w',1),ds('Beban',d.ac_out,'--load','w',2)]},
+   options:{animation:false,responsive:true,maintainAspectRatio:false,layout:{padding:{top:16}},interaction:{mode:'index',intersect:false},
+    plugins:{legend:{display:false},tooltip:{callbacks:{label:i=>` ${i.dataset.label}: ${nf(i.raw)}${i.datasetIndex?' W':'%'}`,afterBody:i=>rules.filter(r=>Math.abs(r.i-i[0].dataIndex)<=1).map(r=>r.time+' '+r.label)}},
+     zoom:{pan:{enabled:true,mode:'x',threshold:15},limits:{x:{minRange:10}},zoom:{wheel:{enabled:true,speed:.08,modifierKey:'ctrl'},pinch:{enabled:true},mode:'x',onZoom:()=>{$('b-zoom').hidden=false;}}}},
+    scales:{x:{ticks:{...tk,maxTicksLimit:innerWidth<600?5:8,maxRotation:0},grid:{display:false}},
+     w:{stack:'s',stackWeight:3,min:0,suggestedMax:100,ticks:{...tk,maxTicksLimit:5,callback:v=>nf(v)+' W'},grid:gr},
+     p:{stack:'s',stackWeight:2,min:0,max:100,offset:true,ticks:{...tk,stepSize:50,callback:v=>v+'%'},grid:gr}}}});
 }
-
-// Auto-refresh 10 detik
-
-(function(){
-var cv,ctx,fd={},raf=null,pts=[],W=0,H=0;
-
-window.showFlowView=function(){
-  document.getElementById('flow-view').style.display='block';
-  document.getElementById('graph-view').style.display='none';
-  window._flowMode=false;
-  var btn=document.getElementById('btn-chart-toggle');if(btn){btn.textContent='📊 Graph & History';btn.style.background='#0f4c75';btn.style.borderColor='#0ea5e9';btn.style.color='#e0f2fe';}  
-  if(window.chart){try{window.chart.options.plugins.zoom.pan.enabled=false;window.chart.update('none');}catch(e){}}
-  _start();
-};
-window.showGraphView=function(){
-  document.getElementById('flow-view').style.display='none';
-  document.getElementById('graph-view').style.display='block';
-  window._flowMode=true;
-  var btn=document.getElementById('btn-chart-toggle');if(btn){btn.textContent='← Back to Energy Flow';btn.style.background='#1e293b';btn.style.borderColor='#334155';btn.style.color='#94a3b8';}
-  _stop();
-  if(window.chart){try{window.chart.options.plugins.zoom.pan.enabled=true;window.chart.update('none');}catch(e){}}
-  loadChart(24,'1D',document.querySelector('.btn-period.active'));
-};
-window.initFlow=function(){
-  cv=document.getElementById('flowCv');
-  ctx=cv.getContext('2d');
-  _fetch();setInterval(_fetch,5000);
-  setTimeout(_start,300);
-  window.addEventListener('resize',function(){_stop();setTimeout(_start,200);});
-  // Render battery health
-  fetch('/api/status').then(function(r){return r.json();}).then(function(d){if(typeof renderHealth==='function')renderHealth(d.degradation||null);});
-};
-
-function _stop(){if(raf){cancelAnimationFrame(raf);raf=null;}}
-
-function _start(){
-  if(!cv)return;
-  var dpr=window.devicePixelRatio||1;
-  W=Math.min(480,window.innerWidth-28);
-  H=W*1.12;
-  cv.width=W*dpr;cv.height=H*dpr;
-  cv.style.width=W+'px';cv.style.height=H+'px';
-  ctx.setTransform(1,0,0,1,0,0);
-  ctx.scale(dpr,dpr);
-  _buildPts();_stop();_draw();
-}
-
-function _buildPts(){
-  pts=[];
-  var pv=parseFloat(fd.pv)||0,ac=parseFloat(fd.ac_out)||0,dc=parseFloat(fd.dc_out)||0;
-  if(pv>0)pts=pts.concat(_mk('pv_bat','#22c55e',pv));
-  if(fd.ac_on==='ON')pts=pts.concat(_mk('bat_ac','#f97316',ac));
-  if(fd.dc_on==='ON')pts=pts.concat(_mk('bat_dc','#f97316',dc>0?dc:5));
-}
-
-function _mk(key,col,w){
-  var n=Math.min(5,Math.max(1,Math.floor(w/100)));
-  var sp=w>300?0.010:w>100?0.006:0.003;
-  var ln=Math.min(0.15,Math.max(0.05,w/2500));
-  var a=[];for(var k=0;k<n;k++)a.push({key:key,col:col,t:(k/n+k*0.06)%1,sp:sp,ln:ln});
-  return a;
-}
-
-function _pt(path,t){
-  var L=[];
-  for(var k=0;k<path.length-1;k++){var dx=path[k+1].x-path[k].x,dy=path[k+1].y-path[k].y;L.push(Math.sqrt(dx*dx+dy*dy));}
-  var tot=0;for(var k=0;k<L.length;k++)tot+=L[k];
-  var d=t*tot;
-  for(var k=0;k<L.length;k++){if(d<=L[k]){var r=d/L[k];return{x:path[k].x+(path[k+1].x-path[k].x)*r,y:path[k].y+(path[k+1].y-path[k].y)*r};}d-=L[k];}
-  return path[path.length-1];
-}
-
-function _ico(type,cx,cy,r,col){
-  ctx.save();ctx.strokeStyle=col;ctx.fillStyle=col;ctx.lineWidth=Math.max(1,r*0.12);
-  var s=r*0.48;
-  if(type==='pv'){for(var a=-1;a<=1;a++)for(var b=-1;b<=1;b++)ctx.strokeRect(cx+a*s*0.66-s*0.28,cy+b*s*0.66-s*0.28,s*0.56,s*0.56);}
-  else if(type==='grid'){ctx.beginPath();ctx.moveTo(cx+s*0.2,cy-s);ctx.lineTo(cx-s*0.3,cy+s*0.1);ctx.lineTo(cx+s*0.05,cy+s*0.1);ctx.lineTo(cx-s*0.2,cy+s);ctx.lineTo(cx+s*0.3,cy-s*0.1);ctx.lineTo(cx-s*0.05,cy-s*0.1);ctx.closePath();ctx.fill();}
-  else if(type==='bat'){var w=r,h=r*0.55;ctx.strokeRect(cx-w/2,cy-h/2,w,h);ctx.fillRect(cx+w/2,cy-h*0.22,r*0.1,h*0.44);ctx.fillRect(cx-w*0.25,cy-h*0.22,w*0.5,h*0.44);}
-  else if(type==='dc'){ctx.lineWidth=Math.max(2,r*0.15);ctx.beginPath();ctx.moveTo(cx-s*0.6,cy-s*0.2);ctx.lineTo(cx+s*0.6,cy-s*0.2);ctx.stroke();ctx.setLineDash([r*0.12,r*0.1]);ctx.lineWidth=Math.max(1,r*0.08);ctx.beginPath();ctx.moveTo(cx-s*0.6,cy+s*0.2);ctx.lineTo(cx+s*0.6,cy+s*0.2);ctx.stroke();ctx.setLineDash([]);}
-  else if(type==='ac'){ctx.beginPath();ctx.arc(cx,cy,s,0,Math.PI*2);ctx.stroke();ctx.beginPath();ctx.moveTo(cx-s*0.45,cy);ctx.bezierCurveTo(cx-s*0.15,cy-s*0.38,cx+s*0.15,cy+s*0.38,cx+s*0.45,cy);ctx.stroke();}
-  ctx.restore();
-}
-
-function _draw(){
-  if(!W||W<10){raf=requestAnimationFrame(_draw);return;}
-  ctx.clearRect(0,0,W,H);
-  var pv=parseFloat(fd.pv)||0,ac=parseFloat(fd.ac_out)||0;
-  var dc=parseFloat(fd.dc_out)||0,gv=parseFloat(fd.grid_v)||0;
-  var soc=parseFloat(fd.soc)||0,acOn=fd.ac_on==='ON';
-  var tr=fd.time_rem||'--',td=fd.time_rem_dir||0;
-  var pad=W*0.06,nR=W*0.09,bR=W*0.17,mx=W/2,my=H*0.48;
-  var N={pv:{x:pad+nR,y:H*0.15},grid:{x:W-pad-nR,y:H*0.15},dc:{x:pad+nR,y:H*0.82},ac:{x:W-pad-nR,y:H*0.82}};
-  var jT=my-bR*0.35,jB=my+bR*0.35;
-  var PA={
-    pv_bat:[{x:N.pv.x,y:N.pv.y+nR},{x:N.pv.x,y:jT},{x:mx-bR*0.93,y:jT}],
-    grid_bat:[{x:N.grid.x,y:N.grid.y+nR},{x:N.grid.x,y:jT},{x:mx+bR*0.93,y:jT}],
-    bat_dc:[{x:mx-bR*0.93,y:jB},{x:N.dc.x,y:jB},{x:N.dc.x,y:N.dc.y-nR}],
-    bat_ac:[{x:mx+bR*0.93,y:jB},{x:N.ac.x,y:jB},{x:N.ac.x,y:N.ac.y-nR}]
-  };
-  var act={pv_bat:pv>0,bat_ac:acOn,bat_dc:dc>0,grid_bat:false};
-  var acl={pv_bat:'#22c55e',bat_ac:'#f97316',bat_dc:'#f97316',grid_bat:'#0ea5e9'};
-  ctx.lineCap='round';ctx.lineJoin='round';
-  var ks=Object.keys(PA);
-  for(var ki=0;ki<ks.length;ki++){
-    var k=ks[ki],p=PA[k];
-    ctx.strokeStyle=act[k]?acl[k]+'44':'#1e293b';ctx.lineWidth=3;
-    ctx.beginPath();ctx.moveTo(p[0].x,p[0].y);
-    for(var pi=1;pi<p.length-1;pi++)ctx.arcTo(p[pi].x,p[pi].y,p[pi+1].x,p[pi+1].y,16);
-    ctx.lineTo(p[p.length-1].x,p[p.length-1].y);ctx.stroke();
-  }
-  var jd=[[mx-bR*0.93,jT],[mx+bR*0.93,jT],[mx-bR*0.93,jB],[mx+bR*0.93,jB]];
-  for(var ji=0;ji<jd.length;ji++){ctx.beginPath();ctx.arc(jd[ji][0],jd[ji][1],3.5,0,Math.PI*2);ctx.fillStyle='#475569';ctx.fill();}
-  for(var pi=0;pi<pts.length;pi++){
-    var p=pts[pi],path=PA[p.key];if(!path)continue;
-    p.t=(p.t+p.sp)%1;
-    var h=_pt(path,p.t),tl=_pt(path,Math.max(0,p.t-p.ln));
-    var g=ctx.createLinearGradient(tl.x,tl.y,h.x,h.y);
-    g.addColorStop(0,p.col+'00');g.addColorStop(1,p.col);
-    ctx.strokeStyle=g;ctx.lineWidth=4;ctx.beginPath();ctx.moveTo(tl.x,tl.y);ctx.lineTo(h.x,h.y);ctx.stroke();
-  }
-  var nd=[
-    {k:'pv', t:'pv',  v:pv+'W',  l:'PV',   c:pv>0?'#22c55e':'#475569',  a:pv>0},
-    {k:'grid',t:'grid',v:gv+'V', l:'GRID', c:gv>50?'#0ea5e9':'#475569', a:gv>50},
-    {k:'dc', t:'dc',  v:dc+'W',  l:'DC',   c:fd.dc_on==='ON'?'#f97316':'#475569',  a:fd.dc_on==='ON'},
-    {k:'ac', t:'ac',  v:ac+'W',  l:'AC',   c:acOn?'#f97316':'#475569',  a:acOn}
-  ];
-  for(var ni=0;ni<nd.length;ni++){
-    var n=nd[ni],np=N[n.k];
-    ctx.beginPath();ctx.arc(np.x,np.y,nR,0,Math.PI*2);
-    ctx.fillStyle=n.a?n.c+'33':'#1e293b';ctx.fill();
-    ctx.strokeStyle=n.c;ctx.lineWidth=2;ctx.stroke();
-    _ico(n.t,np.x,np.y-nR*0.32,nR*0.35,n.c);
-    ctx.textAlign='center';
-    ctx.fillStyle=n.c;ctx.font='bold '+Math.round(W*0.030)+'px Courier New';
-    ctx.fillText(n.v,np.x,np.y+nR*0.22);
-    ctx.globalAlpha=0.65;
-    ctx.fillStyle=n.c;ctx.font=Math.round(W*0.024)+'px Courier New';
-    ctx.fillText(n.l,np.x,np.y+nR*0.55);
-    ctx.globalAlpha=1.0;
-  }
-  var sc=soc>50?'#22c55e':soc>=30?'#f97316':'#ef4444';
-  var sA=Math.PI*0.65,eA=Math.PI*2.35;
-  ctx.beginPath();ctx.arc(mx,my,bR,sA,eA);ctx.strokeStyle='#1e293b';ctx.lineWidth=8;ctx.lineCap='round';ctx.stroke();
-  ctx.beginPath();ctx.arc(mx,my,bR,sA,sA+(eA-sA)*(soc/100));ctx.strokeStyle=sc;ctx.lineWidth=8;ctx.stroke();
-  _ico('bat',mx,my-bR*0.42,bR*0.25,sc);
-  ctx.fillStyle=sc;ctx.font='bold '+Math.round(W*0.075)+'px Courier New';ctx.textAlign='center';
-  ctx.fillText(soc+'%',mx,my+bR*0.1);
-  ctx.font=Math.round(W*0.032)+'px Courier New';
-  ctx.fillStyle=td>0?'#22c55e':td<0?'#ef4444':'#475569';
-  ctx.fillText(tr,mx,my+bR*0.4);
-  raf=requestAnimationFrame(_draw);
-}
-
-async function _fetch(){
-  try{var r=await fetch('/api/status');fd=await r.json();_buildPts();}catch(e){}
-}
-})();
-
-function toggleLog(){
-  document.getElementById('log-modal').classList.add('show');
-}
-function closeLogModal(){
-  document.getElementById('log-modal').classList.remove('show');
-}
-function showForecast(day) {
-  const w = window._weatherData;
-  if (!w) return;
-  const isToday = day === 'today';
-  document.getElementById('fc-title').textContent = isToday ? 'TODAY FORECAST' : 'TOMORROW FORECAST';
-  const hourly = isToday ? w.irr_today : w.irr_tomorrow;
-  if (!hourly || !hourly.length) {
-    document.getElementById('fc-content').innerHTML = '<div style="color:#475569;text-align:center;padding:20px">No hourly data</div>';
-    document.getElementById('fc-modal').classList.add('show');
-    return;
-  }
-  const nowH = new Date().getHours();
-  const startH = isToday ? Math.max(nowH, 6) : 6;
-  const MAX = 800;
-  let html = '';
-  hourly.forEach(function(d) {
-    if (d.h < startH || d.h > 17) return;
-    const kwh = (d.irr * 6 * 0.15 / 1000).toFixed(2);
-    const pct = Math.round((d.irr / MAX) * 100);
-    const col = d.irr >= 250 ? '#22c55e' : d.irr >= 100 ? '#eab308' : '#64748b';
-    html += '<div style="display:flex;align-items:center;padding:8px 0;border-bottom:1px solid #0f172a">'
-      + '<span style="font-size:13px;font-weight:700;width:50px">' + String(d.h).padStart(2,'0') + ':00</span>'
-      + '<span style="font-size:15px;width:24px;text-align:center">' + d.icon + '</span>'
-      + '<div style="flex:1;margin:0 8px;height:4px;background:#0f172a;border-radius:2px"><div style="height:100%;width:' + pct + '%;background:' + col + ';border-radius:2px"></div></div>'
-      + '<span style="font-size:11px;color:' + col + ';width:60px;text-align:right">' + d.irr + 'W/m²</span>'
-      + '<span style="font-size:12px;font-weight:700;color:' + col + ';width:60px;text-align:right">~' + kwh + 'kWh</span>'
-      + '</div>';
-  });
-  if (!html) html = '<div style="color:#475569;text-align:center;padding:20px">No data for this period</div>';
-  document.getElementById('fc-content').innerHTML = html;
-  document.getElementById('fc-modal').classList.add('show');
-}
-fetchStatus();
-setInterval(fetchStatus, 5000);
-
-// ── MODAL ────────────────────────────────────────────────────────
-function showAcModal() {
-  const isOn = currentAcOn === 'ON';
-  const action = isOn ? 'OFF' : 'ON';
-  pendingAction = { type: 'ac', value: action };
-  document.getElementById('modal-title').textContent = 'KONFIRMASI AC';
-  document.getElementById('modal-info').innerHTML =
-    `AC sekarang: <strong>${currentAcOn}</strong><br>Yakin Turn AC <strong>${action}</strong>?`;
-  const confirmBtn = document.getElementById('modal-confirm');
-  confirmBtn.textContent = `Ya, Turn ${action}`;
-  confirmBtn.style.cssText = isOn
-    ? 'background:#dc2626;color:#fff;flex:1;padding:10px;border-radius:6px;font-family:monospace;font-weight:bold;cursor:pointer'
-    : 'background:#16a34a;color:#fff;flex:1;padding:10px;border-radius:6px;font-family:monospace;font-weight:bold;cursor:pointer';
-  document.getElementById('modal').classList.add('show');
-}
-
-function showModal(type) {
-  pendingAction = { type };
-  const isAuto = type === 'pause';
-  document.getElementById('modal-title').textContent = isAuto ? 'PAUSE AUTOMATION' : 'RESUME AUTOMATION';
-  document.getElementById('modal-info').innerHTML = isAuto
-    ? 'Semua rule akan <strong>berhenti</strong>.<br>Yakin pause automation?'
-    : 'Automation akan <strong>aktif kembali</strong>.<br>Yakin resume?';
-  const confirmBtn = document.getElementById('modal-confirm');
-  confirmBtn.textContent = isAuto ? 'Ya, Pause' : 'Ya, Resume';
-  confirmBtn.style.cssText = 'background:#0ea5e9;color:#fff;flex:1;padding:10px;border-radius:6px;font-family:monospace;font-weight:bold;cursor:pointer';
-  document.getElementById('modal').classList.add('show');
-}
-
-function closeModal() {
-  document.getElementById('modal').classList.remove('show');
-  pendingAction = null;
-}
-
-async function doConfirm() {
-  if (!pendingAction) return;
-  closeModal();
-  try {
-    await fetch('/api/action', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify(pendingAction)
-    });
-    setTimeout(fetchStatus, 1000);
-  } catch(e) {}
-}
-
-// ── SYSTEM STATUS ───────────────────────────────────────────────
-let _sysTimer = null;
-async function showSystemPopup() {
-  document.getElementById('sys-modal').classList.add('show');
-  await _fetchSys();
-  _sysTimer = setInterval(_fetchSys, 3000);
-}
-async function _fetchSys() {
-  try {
-    const r = await fetch('/api/system');
-    const d = await r.json();
-    const cpuCls = d.cpu > 80 ? 'red' : d.cpu > 50 ? 'yellow' : 'green';
-    const tmpCls = d.temp > 70 ? 'red' : d.temp > 55 ? 'yellow' : 'green';
-    const ramCls = d.ram_pct > 80 ? 'red' : d.ram_pct > 60 ? 'yellow' : 'green';
-    document.getElementById('sys-cpu').innerHTML =
-      `<span class="${cpuCls}">${d.cpu}%</span>`;
-    document.getElementById('sys-temp').innerHTML =
-      `<span class="${tmpCls}">${d.temp}°C</span>`;
-    document.getElementById('sys-ram').innerHTML =
-      `<span class="${ramCls}">${d.ram_used}MB / ${d.ram_total}MB (${d.ram_pct}%)</span>`;
-    document.getElementById('sys-disk').textContent =
-      `${d.disk_used}GB / ${d.disk_total}GB (${d.disk_pct}%)`;
-    document.getElementById('sys-uptime').textContent = d.uptime;
-  } catch(e) {
-    document.getElementById('sys-content').innerHTML =
-      '<div style="color:#ef4444">Gagal memuat data sistem</div>';
-  }
-}
-
-function closeSysModal() {
-  document.getElementById('sys-modal').classList.remove('show');
-  if(_sysTimer){clearInterval(_sysTimer);_sysTimer=null;}
-}
-
-async function confirmReboot() {
-  if (!confirm('Yakin mau reboot Pi?\nSemua service akan restart ~1 menit.')) return;
-  try {
-    await fetch('/api/reboot', {method:'POST'});
-    closeSysModal();
-    alert('Pi is rebooting... wait ~1 minute then refresh.');
-  } catch(e) {}
-}
-
-// ── CHART ────────────────────────────────────────────────────────
-let chart = null;
-let currentRules = [];
-let filterState = { soc:true, pv:true, acout:true };
-const fColors = {
-  soc:   {border:'#3b82f6',bg:'#1e3a5f'},
-  pv:    {border:'#eab308',bg:'#1a1a00'},
-  acout: {border:'#ef4444',bg:'#2d0000'},
-};
-
-const cursorPlugin = {
-  id: 'cursorLine',
-  afterDraw(chart) {
-    if(chart._cursorX === undefined) return;
-    const ctx = chart.ctx;
-    const yAxis = chart.scales.yPct;
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(chart._cursorX, yAxis.top);
-    ctx.lineTo(chart._cursorX, yAxis.bottom);
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = 'rgba(255,255,255,0.4)';
-    ctx.setLineDash([4,4]);
-    ctx.stroke();
-    ctx.restore();
-  }
-};
-
-const ruleBandPlugin = {
-  id:'ruleBands',
-  beforeDraw(chart) {
-    if (!currentRules.length) return;
-    const {ctx,chartArea:{left,right,top,bottom},scales:{x}} = chart;
-    const labels = chart.data.labels;
-    currentRules.forEach((rule,i) => {
-      const next = currentRules[i+1];
-      const x1i  = labels.findIndex(l => l >= rule.time_str);
-      const x2i  = next ? labels.findIndex(l => l >= next.time_str) : labels.length-1;
-      if (x1i<0) return;
-      const px1 = x.getPixelForValue(x1i);
-      const px2 = x.getPixelForValue(x2i<0?labels.length-1:x2i);
-      const cL  = Math.max(left,px1), cR = Math.min(right,px2);
-      if (cR<=cL) return;
-      ctx.save();
-      ctx.fillStyle = rule.color;
-      ctx.fillRect(cL,top,cR-cL,bottom-top);
-      ctx.font='bold 10px Courier New';
-      ctx.fillStyle=rule.color.replace('0.18','0.9');
-      ctx.fillText(rule.rule,cL+3,top+13);
-      ctx.restore();
-    });
-  }
-};
-
-function getActiveRule(ts) {
-  let a=null;
-  for(const r of currentRules){if(r.time_str<=ts)a=r;else break;}
-  return a;
-}
-
-// Tooltip selalu muncul di area atas grafik (tidak ikut nilai data)
-Chart.Tooltip.positioners.fixedTop = function(items, pos) {
-  if (!items.length) return false;
-  const chart = this.chart;
-  return {
-    x: pos.x,
-    y: chart.chartArea.top + 4,
-  };
-};
-
-function buildChart(data) {
-  const ctx = document.getElementById('mainChart').getContext('2d');
-  if (chart) chart.destroy();
-  chart = new Chart(ctx,{
-    type:'line',
-    data:{
-      labels:data.labels,
-      datasets:[
-        {label:'SOC',data:data.soc,borderColor:'#3b82f6',backgroundColor:'rgba(59,130,246,0.04)',
-         borderWidth:2,pointRadius:0,tension:0.3,yAxisID:'yPct',hidden:!filterState.soc},
-        {label:'PV',data:data.pv,borderColor:'#eab308',backgroundColor:'rgba(234,179,8,0.04)',
-         borderWidth:2,pointRadius:0,tension:0.3,yAxisID:'yW',hidden:!filterState.pv},
-        {label:'TOTAL OUT',data:data.ac_out,borderColor:'#ef4444',backgroundColor:'rgba(239,68,68,0.04)',
-         borderWidth:2,pointRadius:0,tension:0.3,yAxisID:'yW',hidden:!filterState.acout},
-      ]
-    },
-    options:{
-      responsive:true,animation:false,
-      events:[],
-      interaction:{mode:'index',intersect:false,axis:'x'},
-      plugins:{
-        legend:{display:false},
-        tooltip:{
-          enabled:false,
-          position:'fixedTop',
-          backgroundColor:'#1e293b',borderColor:'#334155',borderWidth:1,
-          titleColor:'#94a3b8',bodyColor:'#e2e8f0',padding:10,
-          bodyFont:{family:'Courier New',size:12},titleFont:{family:'Courier New',size:11},
-          callbacks:{
-            title:i=>i[0].label,
-            label:i=>{
-              const v=i.raw;
-              if(i.dataset.label==='SOC')    return ` SOC    : ${v??'--'}%`;
-              if(i.dataset.label==='PV')     return ` PV     : ${v??'--'}W`;
-              if(i.dataset.label==='TOTAL OUT') return ` TOTAL  : ${v??'--'}W`;
-              return '';
-            },
-            afterBody:i=>{
-              const r=getActiveRule(i[0].label);
-              return r?[``,` ■ ${r.label}`]:[];
-            }
-          }
-        },
-        zoom:{
-          pan:{enabled:true,mode:'x',threshold:15},
-          limits:{x:{minRange:10}},
-          zoom:{wheel:{enabled:true,speed:0.1},pinch:{enabled:true,speed:0.05},mode:'x'},
-        },
-      },
-      scales:{
-        x:{
-          ticks:{color:'#94a3b8',font:{family:'Courier New',size:10},maxTicksLimit:8,maxRotation:0},
-          grid:{color:'#1e293b'},
-        },
-        yPct:{type:'linear',position:'left',min:0,max:100,
-          ticks:{color:'#3b82f6',font:{family:'Courier New',size:10},callback:v=>`${v}%`},
-          grid:{color:'#1e293b'},
-        },
-        yW:{type:'linear',position:'right',min:0,suggestedMax:100,
-          ticks:{color:'#94a3b8',font:{family:'Courier New',size:10},callback:v=>`${v}W`},
-          grid:{display:false},
-        },
-      },
-    },
-    plugins:[],  // DEBUG
-  });
-
-  // Touch: tap = tooltip
-  // Touch handler: long press 500ms = tooltip, movement = drag
-  let txs=0,tys=0,tooltipMode=false,longPressTimer=null;
-  const cv = document.getElementById('mainChart');
-
-  function showTooltipAt(clientX, clientY) {
-    if(!chart) return;
-    const rect = cv.getBoundingClientRect();
-    const x = clientX - rect.left;
-    const idx = Math.round(chart.scales.x.getValueForPixel(x));
-    if(idx>=0 && idx<chart.data.labels.length){
-      // Update cursor line
-      chart._cursorX = chart.scales.x.getPixelForValue(idx);
-      chart.draw();
-      const tt = document.getElementById('custom-tooltip');
-      const title = chart.data.labels[idx];
-      let body = '';
-      chart.data.datasets.forEach(ds=>{
-        if(ds.hidden) return;
-        const v = ds.data[idx];
-        if(ds.label==='SOC') body += `<div style="color:#3b82f6">SOC&nbsp;&nbsp;&nbsp;: ${v??'--'}%</div>`;
-        if(ds.label==='PV') body += `<div style="color:#eab308">PV&nbsp;&nbsp;&nbsp;&nbsp;: ${v??'--'}W</div>`;
-        if(ds.label==='TOTAL OUT') body += `<div style="color:#ef4444">TOTAL&nbsp;: ${v??'--'}W</div>`;
-      });
-      // Rule
-      const rule = getActiveRule(title);
-      if(rule) body += `<div style="color:#94a3b8;margin-top:4px">■ ${rule.label}</div>`;
-      document.getElementById('ct-title').textContent = title;
-      document.getElementById('ct-body').innerHTML = body;
-      // Posisi tooltip
-      let tx = x + 10;
-      if(tx + 170 > rect.width) tx = x - 180;
-      tt.style.left = tx + 'px';
-      tt.style.top = '10px';
-      tt.style.display = 'block';
-    }
-  }
-
-  function hideTooltip() {
-    const tt = document.getElementById('custom-tooltip');
-    if(tt) tt.style.display = 'none';
-    if(chart) { chart._cursorX = undefined; chart.draw(); }
-  }
-
-  cv.addEventListener('touchstart', e=>{
-    txs=e.touches[0].clientX;
-    tys=e.touches[0].clientY;
-    tooltipMode=false;
-    clearTimeout(longPressTimer);
-    longPressTimer = setTimeout(()=>{
-      tooltipMode=true;
-      // Disable pan saat tooltip mode
-      if(chart) { chart.options.plugins.zoom.pan.enabled=false; chart.update('none'); }
-      showTooltipAt(txs, tys);
-    }, 500);
-  },{passive:true});
-
-  cv.addEventListener('touchmove', e=>{
-    const dx=Math.abs(e.touches[0].clientX-txs);
-    const dy=Math.abs(e.touches[0].clientY-tys);
-    if(tooltipMode){
-      // Tooltip mode: ikuti jari
-      e.preventDefault();
-      showTooltipAt(e.touches[0].clientX, e.touches[0].clientY);
-    } else if(dx>8||dy>8){
-      // Movement sebelum 500ms: cancel long press, biarkan drag
-      clearTimeout(longPressTimer);
-    }
-  },{passive:false});
-
-  cv.addEventListener('touchend', e=>{
-    clearTimeout(longPressTimer);
-    if(tooltipMode){
-      // Sembunyikan tooltip, re-enable pan
-      hideTooltip();
-      chart.options.plugins.zoom.pan.enabled=true;
-      chart.update('none');
-      tooltipMode=false;
-    }
-  },{passive:true});
-}
-
-async function loadChart(hours, label, btn) {
-  document.querySelectorAll('.btn-period').forEach(b=>b.classList.remove('active'));
-  btn.classList.add('active');
-  try {
-    const r = await fetch(`/api/chart?hours=${hours}&label=${label}`);
-    const d = await r.json();
-    currentRules = d.rules;
-    console.log('buildChart data:', d.labels.length, 'points', 'soc:', d.soc[0]);
-    try {
-      buildChart(d);
-    } catch(e) {
-      document.getElementById('mainChart').insertAdjacentHTML('afterend', '<div style="color:red;padding:10px">ERROR: '+e.message+'</div>');
-    }
-    renderHealth(d.degradation);
-    document.getElementById('sum-title').textContent  = `ENERGY SUMMARY — ${label}`;
-    document.getElementById('sum-pv').textContent     = `${d.summary.pv} kWh`;
-    document.getElementById('sum-load').textContent   = `${d.summary.load} kWh`;
-    const diff=d.summary.diff, el=document.getElementById('sum-diff');
-    if(diff>=0){el.textContent=`+${diff.toFixed(3)} kWh ↑`;el.className='summary-value surplus';}
-    else{el.textContent=`${diff.toFixed(3)} kWh ↓`;el.className='summary-value deficit';}
-  } catch(e) {}
-}
-
-function renderHealth(deg) {
-  const el = document.getElementById('health-content');
-  if (!deg) {
-    el.innerHTML = '<div class="health-note">No data yet. Waiting for a clean discharge window: load > 10W, PV=0, stable consumption.</div>';
-    return;
-  }
-  const pct  = deg.deg_pct;
-  const cls  = pct < 5 ? 'green' : pct < 15 ? 'yellow' : 'red';
-  const note = deg.count < 10
-    ? `<div class="health-note">⚠ Accuracy still low (${deg.count} measurements). Improves after 30+ measurements.</div>`
-    : `<div class="health-note">✓ ${deg.count} measurements collected.</div>`;
-  el.innerHTML = `
-    <div class="health-row">
-      <span class="health-label">Last</span>
-      <span class="summary-value">${deg.last_wh.toLocaleString()} Wh</span>
-    </div>
-    <div class="health-row">
-      <span class="health-label">Measured</span>
-      <span class="summary-value dim">${deg.last_date}</span>
-    </div>
-    <div class="health-row">
-      <span class="health-label">Baseline</span>
-      <span class="summary-value">${deg.baseline.toLocaleString()} Wh</span>
-    </div>
-    <div class="health-row">
-      <span class="health-label">Degradation</span>
-      <span class="summary-value ${cls}">${pct >= 0 ? '+' : ''}${pct}% ↓</span>
-    </div>
-    <div class="health-row">
-      <span class="health-label">Data points</span>
-      <span class="summary-value">${deg.count} measurements</span>
-    </div>
-    ${note}`;
-}
-
-function toggleFilter(key) {
-  filterState[key]=!filterState[key];
-  const box=document.getElementById('box-'+key);
-  const idx={soc:0,pv:1,acout:2}[key];
-  if(chart){chart.data.datasets[idx].hidden=!filterState[key];chart.update();}
-  if(filterState[key]){box.classList.add('checked');box.style.background=fColors[key].bg;}
-  else{box.classList.remove('checked');box.style.background='transparent';}
-}
-
-function resetZoom(){if(chart)chart.resetZoom();}
+$('perseg').onclick=e=>{const b=e.target.closest('button');if(!b)return;hours=+b.dataset.h;press($('perseg'),b);load();};
+$('leg').onclick=e=>{const b=e.target.closest('[data-i]');if(!b)return;const v=b.getAttribute('aria-pressed')!=='true';b.setAttribute('aria-pressed',v);if(chart)chart.setDatasetVisibility(+b.dataset.i,v),chart.update();};
+$('b-zoom').onclick=()=>{chart.resetZoom();$('b-zoom').hidden=true;};
+matchMedia('(prefers-color-scheme:dark)').addEventListener('change',load);
+poll();addEventListener('DOMContentLoaded',load);setInterval(()=>{if(!document.hidden&&$('b-zoom').hidden)load();},300000);
 </script>
 </body>
 </html>
@@ -1680,8 +775,8 @@ def do_action(body):
     try:
         data = json.loads(body)
         t = data.get("type")
-        if t == "ac" and _mqtt_client:
-            _mqtt_client.publish(TOPIC_CMD, data.get("value","OFF"))
+        if t == "ac" and _mqtt_client and data.get("value") in ("ON","OFF"):
+            _mqtt_client.publish(TOPIC_CMD, data["value"])
         elif t == "pause":
             open(PAUSE_FLAG,"w").close()
         elif t == "resume":
@@ -1702,12 +797,14 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(b)
 
         elif self.path.startswith("/static/"):
-            fname = self.path[8:]
+            fname = os.path.basename(self.path)  # tanpa '..': jangan sampai berkas lain terbaca
             fpath = os.path.expanduser(f'~/static/{fname}')
-            if os.path.exists(fpath):
+            if os.path.isfile(fpath):
                 with open(fpath,'rb') as body: data=body.read()
                 self.send_response(200)
                 self.send_header('Content-Type','application/javascript')
+                self.send_header('Cache-Control','max-age=604800')
+                self.send_header('Content-Length',str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
             else:
@@ -1743,6 +840,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(404); self.end_headers()
 
     def do_POST(self):
+        # Hanya JSON: situs lain di browser tidak bisa memencet tombol ini diam-diam
+        if self.headers.get("Content-Type","").split(";")[0] != "application/json":
+            self.send_response(415); self.end_headers(); return
         if self.path == "/api/reboot":
             import subprocess
             subprocess.Popen(["sudo","reboot"])

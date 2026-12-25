@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 automation.py — Bluetti Elite 200 V2 Automation
-v3.2 - A2 selalu aktif, deteksi data basi, kalibrasi SOC bulanan (A8)
+v3.2 - A2 selalu aktif, deteksi data basi, kalibrasi SOC tiap 7 hari (A8)
 """
 
 import os
@@ -37,7 +37,7 @@ A6_RESUME_SOC  = 45    # setelah A2, A6 baru boleh ON lagi di SOC ini
 # Kalibrasi SOC (A8): AC ditahan OFF siang hari sampai baterai penuh
 CALIB_FILE     = os.path.expanduser("~/bluetti_last_calibration.txt")
 CALIB_START_FILE = os.path.expanduser("~/bluetti_calibration_start.txt")
-CALIB_DAYS     = 30
+CALIB_DAYS     = 7      # persen mulai meleset sekitar 4 hari sesudah penuh
 CALIB_TRY_DAYS = 3     # belum penuh setelah 3 hari: berhenti, coba lagi minggu berikutnya
 CALIB_HOLD_SEC = 1800  # SOC harus bertahan 100% selama ini
 
@@ -243,7 +243,7 @@ def check_rules():
             trigger("A5", "NIGHT OFF", [f"SOC={soc:.0f}% < 81%"], "AC OFF", "OFF")
         return
 
-    # KALIBRASI BULANAN: tahan AC OFF sampai penuh; dilewati saat PLN padam
+    # KALIBRASI MINGGUAN: tahan AC OFF sampai penuh; dilewati saat PLN padam
     if not is_malam and calibration_due() and grid is not None and not _grid_outage:
         start_calibration()
         check_timer("A4", False, 600)
