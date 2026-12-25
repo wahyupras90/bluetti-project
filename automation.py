@@ -30,7 +30,8 @@ PAUSE_FLAG     = "/tmp/automation_paused"
 
 DEBOUNCE_SEC   = 120
 STALE_SEC      = 300   # data lebih tua dari ini dianggap basi
-GRID_STABIL_SEC = 30
+GRID_STABIL_SEC = 120  # PLN harus stabil selama ini sebelum AC dimatikan lagi (A7/A8), cegah hidup-mati berulang
+GRID_PADAM_SEC = 10    # PLN harus mati selama ini sebelum dianggap padam; kedipan diabaikan
 A6_RESUME_SOC  = 45    # setelah A2, A6 baru boleh ON lagi di SOC ini
 
 # Kalibrasi SOC (A8): AC ditahan OFF siang hari sampai baterai penuh
@@ -65,7 +66,7 @@ _stale_logged = False
 _calib_date = None
 _calib_start = None   # hari pertama percobaan kalibrasi yang belum berhasil
 _a8_date = None       # tanggal A8 terakhir mematikan AC
-_timers = {"A2": None, "A4": None, "GRID": None, "CALIB": None}
+_timers = {"A2": None, "A4": None, "GRID": None, "PADAM": None, "CALIB": None}
 
 def now_sec(): return time.monotonic()  # tidak terpengaruh lompatan jam NTP
 def ac_is_on(): return state["ac_on"] == "ON"
@@ -218,11 +219,12 @@ def check_rules():
     if check_timer("CALIB", soc >= (100 if _timers["CALIB"] is None else 99), CALIB_HOLD_SEC): save_calibration()
 
     grid_stabil = check_timer("GRID", grid is not None and grid >= 200, GRID_STABIL_SEC)
-    if grid is not None and grid < 150: _grid_outage = True
+    padam = check_timer("PADAM", grid is not None and grid < 150, GRID_PADAM_SEC)
+    if padam: _grid_outage = True
     elif grid_stabil: _grid_outage = False
 
     # 2. FASE MALAM / OUTAGE
-    if grid is not None and grid < 150 and is_malam and soc >= 41:
+    if padam and is_malam and soc >= 41:
         if ac_is_off() and not _a2_lock and debounce_ok("A6"):
             _a6_triggered = True
             trigger("A6", "GRID DOWN", [f"GRID={grid:.0f}V", f"SOC={soc:.0f}%"], "AC ON", "ON")
@@ -233,7 +235,7 @@ def check_rules():
             _a6_triggered = False  # sudah OFF, atau PLN pulih siang: rule siang yang berlaku
         else:
             if debounce_ok("A7"):
-                trigger("A7", "GRID UP", [f"GRID={grid:.0f}V stabil 30s"], "AC OFF", "OFF")
+                trigger("A7", "GRID UP", [f"GRID={grid:.0f}V stabil {GRID_STABIL_SEC}s"], "AC OFF", "OFF")
             return
 
     if is_malam and soc < 81:
