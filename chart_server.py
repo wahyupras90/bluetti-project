@@ -184,6 +184,13 @@ def get_pv_today():
         _pv_cache["ts"] = _time.time()
     return _pv_cache["val"]
 
+def read_batas():
+    """Batas SOC yang sedang dipakai automation.py; None bila berkas belum ada."""
+    try:
+        with open("/tmp/bluetti_batas.txt") as f: return int(f.read())
+    except (OSError, ValueError):
+        return None
+
 def calibration_days():
     try:
         with open(CALIB_FILE) as f:
@@ -260,6 +267,7 @@ def get_status():
         "absorbed_pct": absorbed_pct,
         "pv_today": round(pv_today, 2) if pv_today is not None else None,
         "calibration_days": calibration_days(),
+        "batas": read_batas(),
         "degradation": load_degradation(),
         "forecast_irr": (get_weather() or {}).get("today", {}).get("irr_now"),
     }
@@ -563,8 +571,8 @@ section{background:var(--card);border:1px solid var(--line);border-radius:10px;p
 .soc b{font-size:60px;line-height:1;letter-spacing:-2px}
 .bar{position:relative;height:12px;border-radius:6px;background:var(--track);margin:14px 0 4px;overflow:hidden}
 .bar i{display:block;height:100%;background:var(--bat);transition:width .4s}
-.bar u{position:absolute;left:40%;top:0;bottom:0;width:2px;background:var(--ink);opacity:.55}
-.mark{position:relative;height:18px;font-size:12px;color:var(--dim)}.mark span{position:absolute;left:40%;transform:translateX(-50%);white-space:nowrap}
+.bar u{position:absolute;left:var(--b,90%);top:0;bottom:0;width:2px;background:var(--ink);opacity:.55}
+.mark{position:relative;height:18px;font-size:12px;color:var(--dim)}.mark span{position:absolute;right:calc(100% - var(--b,90%));white-space:nowrap}
 .flow{display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid var(--line);margin-top:12px;padding-top:12px;gap:8px}
 .flow div{min-width:0}.flow span{display:block;font-size:13px;color:var(--dim)}.flow b{font-size:19px;white-space:nowrap}
 .sun{color:var(--sun)}.bat{color:var(--bat)}.load{color:var(--load)}
@@ -609,7 +617,7 @@ dialog::backdrop{background:rgb(0 0 0/.5)}dialog p{margin:8px 0 18px}dialog div{
 <section id="s-now">
   <div class="soc"><b id="soc">--%</b><span id="state" class="dim">Memuat data baterai…</span></div>
   <div class="bar"><i id="socbar" style="width:0"></i><u></u></div>
-  <div class="mark"><span>AC mati di 40%</span></div>
+  <div class="mark"><span id="batas"></span></div>
   <div class="flow">
     <div><span>Panel surya</span><b class="sun" id="pv">--</b></div>
     <div><span>Beban AC</span><b class="load" id="ac">--</b></div>
@@ -684,6 +692,7 @@ function draw(){
   $('soc').textContent=s.soc==null?'--%':nf(s.soc)+'%';
   $('soc').className=s.soc!=null&&s.soc<=40?'bad':'';
   $('socbar').style.width=(s.soc||0)+'%';
+  if(s.batas!=null){document.documentElement.style.setProperty('--b',s.batas+'%');$('batas').textContent='AC ditahan mulai '+s.batas+'%';}
   const rem=s.time_rem&&s.time_rem!=='--'?dur(s.time_rem):'';
   $('state').textContent=net>10?'Mengisi '+W(net)+(rem?', penuh sekitar '+rem+' lagi':''):net<-10?'Terpakai '+W(-net)+(rem?', sisa sekitar '+rem:''):'Diam, tidak mengisi dan tidak terpakai';
   $('pv').textContent=W(s.pv);$('ac').textContent=s.ac_on==='ON'?W(s.ac_out):'Mati';$('dc').textContent=s.dc_on==='ON'?W(s.dc_out):'Mati';
@@ -695,7 +704,7 @@ function draw(){
     else if(Date.now()>waitAc.t){msg('Bluetti belum mengikuti perintah. Coba lagi, atau cek sambungan Bluetooth di log.',true);waitAc=null;}}
   $('b-ac').disabled=!known||!!waitAc;$('b-ac').textContent=waitAc?'Mengirim…':on?'Matikan AC':'Nyalakan AC';$('b-ac').className=on?'':'main';
   $('autost').textContent=!s.auto_active?'Otomasi mati':s.auto_paused?'Otomasi dijeda':'Otomasi berjalan';
-  $('autonote').textContent=s.auto_paused?'AC tidak diatur, termasuk batas 40%':'Mengatur AC sesuai baterai dan PLN';
+  $('autonote').textContent=s.auto_paused?'Hanya batas aman 40% yang tetap bekerja':'Mengatur AC sesuai baterai dan PLN';
   $('b-auto').disabled=false;$('b-auto').textContent=s.auto_paused?'Lanjutkan':'Jeda otomasi';
   sun();health();
   const l=$('log'),b=l.scrollHeight-l.scrollTop-l.clientHeight<30;l.textContent=(s.log||[]).join('\n')||'Log masih kosong.';if(b)l.scrollTop=l.scrollHeight;
@@ -724,7 +733,7 @@ $('b-ac').onclick=async()=>{const v=S.ac_on==='ON'?'OFF':'ON';
   if(!await ask(v==='ON'?'Nyalakan AC?':'Matikan AC?',v==='ON'?'Beban rumah akan memakai baterai.':'Beban yang memakai baterai akan terputus dari Bluetti.',v==='ON'?'Nyalakan':'Matikan',v==='OFF'))return;
   try{await post('/api/action',{type:'ac',value:v});waitAc={v,t:Date.now()+20000};msg('Perintah dikirim, menunggu Bluetti…');draw();}catch(e){msg('Perintah gagal dikirim ke Pi.',true);}};
 $('b-auto').onclick=async()=>{const p=S.auto_paused;
-  if(!await ask(p?'Lanjutkan otomasi?':'Jeda otomasi?',p?'AC kembali diatur otomatis.':'Semua aturan berhenti, termasuk mematikan AC di 40%.',p?'Lanjutkan':'Jeda',!p))return;
+  if(!await ask(p?'Lanjutkan otomasi?':'Jeda otomasi?',p?'AC kembali diatur otomatis.':'AC tidak menyala sendiri saat PLN padam. Batas aman 40% tetap bekerja.',p?'Lanjutkan':'Jeda',!p))return;
   try{await post('/api/action',{type:p?'resume':'pause'});S.auto_paused=!p;msg('');draw();}catch(e){msg('Perintah gagal dikirim ke Pi.',true);}};
 $('b-reboot').onclick=async()=>{if(!await ask('Reboot Pi?','Otomasi dan halaman ini berhenti sekitar 1 menit.','Reboot',true))return;
   try{await post('/api/reboot');warn('Pi sedang reboot. Halaman tersambung lagi sendiri.');}catch(e){warn('Perintah reboot gagal dikirim.');}};

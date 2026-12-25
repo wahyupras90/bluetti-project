@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """
 automation.py — Bluetti Elite 200 V2 Automation
+v3.3 - masuk malam ~90% supaya semalaman minimal 80% (cadangan PLN padam), PLN padam siang pun AC ON, batas siang ikut prakiraan matahari
 v3.2 - A2 selalu aktif, deteksi data basi, kalibrasi SOC tiap 7 hari (A8)
 """
 
 import os
+import json
 import time
 import logging
+import threading
+import urllib.request
 from datetime import datetime
 import paho.mqtt.client as mqtt
 
@@ -30,6 +34,7 @@ PAUSE_FLAG     = "/tmp/automation_paused"
 
 DEBOUNCE_SEC   = 120
 STALE_SEC      = 300   # data lebih tua dari ini dianggap basi
+GRID_NORMAL_V  = 180   # PLN rumah kadang 190-200 V; saat padam terbaca 0
 GRID_STABIL_SEC = 180  # PLN harus stabil selama ini sebelum AC dimatikan lagi (A7/A8), cegah hidup-mati berulang
 GRID_PADAM_SEC = 10    # PLN harus mati selama ini sebelum dianggap padam; kedipan diabaikan
 A6_RESUME_SOC  = 45    # setelah A2, A6 baru boleh ON lagi di SOC ini
@@ -40,6 +45,21 @@ CALIB_START_FILE = os.path.expanduser("~/bluetti_calibration_start.txt")
 CALIB_DAYS     = 7      # persen mulai meleset sekitar 4 hari sesudah penuh
 CALIB_TRY_DAYS = 3     # belum penuh setelah 3 hari: berhenti, coba lagi minggu berikutnya
 CALIB_HOLD_SEC = 1800  # SOC harus bertahan 100% selama ini
+
+# Cadangan malam minimal 80%. Baterai turun sendiri ~4% semalam, sisanya cadangan untuk prakiraan meleset.
+NIGHT_SOC      = 90    # AC OFF di SOC ini pada sore/malam
+DAY_MIN_SOC    = 50    # batas terendah siang hari walaupun prakiraan cerah
+DAY_ON_GAP     = 10    # AC baru ON lagi bila SOC sekian persen di atas batas siang
+DAY_ON_MIN     = 55
+WH_PER_PCT     = 25    # Wh panel untuk menaikkan SOC 1% (data Nov-Des 2026)
+KWH_PER_IRR    = 0.715 # panel 715 Wp
+BATAS_FILE     = "/tmp/bluetti_batas.txt"  # dibaca chart_server.py
+FORECAST_URL   = ("https://api.open-meteo.com/v1/forecast?latitude=-7.88&longitude=110.31"
+                  "&hourly=shortwave_radiation&timezone=Asia%2FJakarta&forecast_days=1")
+# Bagian prakiraan yang benar-benar masuk baterai sejak jam itu sampai sore (data Nov-Des 2026, sisi hati-hati)
+FORECAST_REAL  = [(6, .60), (8, .57), (10, .52), (12, .45), (13, .40), (14, .25), (15, .12), (16, .05), (18, 0)]
+# W/m2 per jam bila prakiraan tidak bisa diambil: anggap hari berawan
+IRR_BERAWAN    = {6: 20, 7: 110, 8: 250, 9: 380, 10: 470, 11: 520, 12: 520, 13: 460, 14: 360, 15: 240, 16: 120, 17: 30}
 
 # ================================================================
 # LOGGING
@@ -57,15 +77,14 @@ state = {
 _updated = {}  # waktu terakhir tiap data diterima
 _mulai = None  # waktu evaluasi pertama
 
-_last_trigger = {f"A{i}": float("-inf") for i in ["1", "1b", "2", "3", "4s", "5", "6", "7", "8"]}
+_last_trigger = {f"A{i}": float("-inf") for i in ["2", "3", "4s", "5", "6", "7", "8"]}
 _a6_triggered = False
-_a4s_date = None      # tanggal A4s terakhir; A3 siang ditahan pada tanggal itu
+_forecast = (None, {})  # (tanggal, {jam: W/m2})
 _a2_lock = False
 _grid_outage = False
 _stale_logged = False
 _calib_date = None
 _calib_start = None   # hari pertama percobaan kalibrasi yang belum berhasil
-_a8_date = None       # tanggal A8 terakhir mematikan AC
 _timers = {"A2": None, "A4": None, "GRID": None, "PADAM": None, "CALIB": None}
 
 def now_sec(): return time.monotonic()  # tidak terpengaruh lompatan jam NTP
@@ -144,6 +163,40 @@ def calibration_due():
     # Tiap minggu sejak hari pertama: 3 hari mencoba, 4 hari istirahat
     return _calib_start is None or (today - _calib_start).days % 7 < CALIB_TRY_DAYS
 
+def fetch_forecast():
+    """Ambil prakiraan radiasi hari ini; gagal = pakai yang terakhir untuk tanggal yang sama."""
+    global _forecast
+    with urllib.request.urlopen(FORECAST_URL, timeout=15) as r:
+        h = json.load(r)["hourly"]
+    irr = {int(t[11:13]): float(v) for t, v in zip(h["time"], h["shortwave_radiation"]) if v is not None}
+    if all(j in irr for j in range(6, 18)):
+        _forecast = (datetime.strptime(h["time"][0][:10], "%Y-%m-%d").date(), irr)
+
+def forecast_loop():
+    while True:
+        try:
+            fetch_forecast()
+        except Exception as e:
+            log.warning(f"Prakiraan gagal diambil: {e}")
+        time.sleep(1800)
+
+def day_floor():
+    """SOC terendah sekarang supaya sisa matahari masih cukup mengisi ke NIGHT_SOC."""
+    now = datetime.now()
+    jam = now.hour + now.minute / 60
+    if not 6 <= jam < 18: return NIGHT_SOC
+    irr = _forecast[1] if _forecast[0] == now.date() else IRR_BERAWAN
+    sisa = irr[now.hour] * (1 - now.minute / 60) + sum(irr[j] for j in range(now.hour + 1, 18))
+    for (a, p), (b, q) in zip(FORECAST_REAL, FORECAST_REAL[1:]):
+        if a <= jam < b:
+            nyata = p + (q - p) * (jam - a) / (b - a)
+    return round(min(NIGHT_SOC, max(DAY_MIN_SOC, NIGHT_SOC - sisa * KWH_PER_IRR * nyata / WH_PER_PCT)))
+
+def write_batas(val):
+    try:
+        with open(BATAS_FILE, "w") as f: f.write(str(val))
+    except OSError: pass
+
 def write_log(rule_id, rule_name, detail_lines, action):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     header = f"[{ts}] {rule_id} {rule_name}"
@@ -175,7 +228,7 @@ def trigger(rule_id, name, details, action, val):
 # EVALUASI RULE
 # ================================================================
 def check_rules():
-    global _a6_triggered, _a4s_date, _a2_lock, _grid_outage, _stale_logged, _a8_date, _mulai
+    global _a6_triggered, _a2_lock, _grid_outage, _stale_logged, _mulai
     if _mulai is None: _mulai = now_sec()
     soc = state["soc"]
 
@@ -218,13 +271,13 @@ def check_rules():
     # Mulai dihitung di 100%, lalu turun ke 99% masih dianggap penuh
     if check_timer("CALIB", soc >= (100 if _timers["CALIB"] is None else 99), CALIB_HOLD_SEC): save_calibration()
 
-    grid_stabil = check_timer("GRID", grid is not None and grid >= 200, GRID_STABIL_SEC)
+    grid_stabil = check_timer("GRID", grid is not None and grid >= GRID_NORMAL_V, GRID_STABIL_SEC)
     padam = check_timer("PADAM", grid is not None and grid < 150, GRID_PADAM_SEC)
     if padam: _grid_outage = True
     elif grid_stabil: _grid_outage = False
 
-    # 2. FASE MALAM / OUTAGE
-    if padam and is_malam and soc >= 41:
+    # 2. PLN PADAM (siang maupun malam): baterai menyala sampai A2
+    if padam and soc >= 41:
         if ac_is_off() and not _a2_lock and debounce_ok("A6"):
             _a6_triggered = True
             trigger("A6", "GRID DOWN", [f"GRID={grid:.0f}V", f"SOC={soc:.0f}%"], "AC ON", "ON")
@@ -238,9 +291,9 @@ def check_rules():
                 trigger("A7", "GRID UP", [f"GRID={grid:.0f}V stabil {GRID_STABIL_SEC}s"], "AC OFF", "OFF")
             return
 
-    if is_malam and soc < 81:
+    if is_malam and soc <= NIGHT_SOC:
         if ac_is_on() and debounce_ok("A5") and grid_stabil:
-            trigger("A5", "NIGHT OFF", [f"SOC={soc:.0f}% < 81%"], "AC OFF", "OFF")
+            trigger("A5", "NIGHT OFF", [f"SOC={soc:.0f}% <= {NIGHT_SOC}%"], "AC OFF", "OFF")
         return
 
     # KALIBRASI MINGGUAN: tahan AC OFF sampai penuh; dilewati saat PLN padam
@@ -248,48 +301,19 @@ def check_rules():
         start_calibration()
         check_timer("A4", False, 600)
         if ac_is_on() and debounce_ok("A8"):
-            _a8_date = datetime.now().date()
             trigger("A8", "CALIBRATE", [f"SOC={soc:.0f}% → 100%"], "AC OFF", "OFF")
         return
 
-    # 3. KICKSTART PAGI
-    if is_time_range("06:00", "06:05") and soc >= 55:
-        if ac_is_off() and debounce_ok("A1b"):
-            trigger("A1b", "START 06", [f"SOC={soc:.0f}% (>= 55)"], "AC ON", "ON")
+    # 3. FASE SIANG: pakai baterai selama sisa matahari masih cukup untuk mengisi lagi
+    if is_malam or _grid_outage:
+        check_timer("A4", False, 300)
         return
-
-    if is_time_range("07:00", "07:05") and (45 < soc < 65):
-        if ac_is_off() and debounce_ok("A1"):
-            trigger("A1", "START 07", [f"SOC={soc:.0f}% (46 - 64)"], "AC ON", "ON")
-        return
-
-    # 4. FASE SIANG: PEMUTUS (OFF)
-
-    if is_time_range("11:30", "15:30") and ac_is_on():
-        if check_timer("A4", soc <= 75, 600):
-            if debounce_ok("A4s"):
-                _a4s_date = datetime.now().date(); trigger("A4s", "DAY OFF", [f"SOC={soc:.0f}% <= 75% selama 10m"], "AC OFF", "OFF")
-            return
-    else:
-        check_timer("A4", False, 600)
-
-    # 5. FASE SIANG: RECOVERY (ON)
-    if is_time_range("06:30", "15:30"):
-        # Reset flags
-        if soc >= 90:
-            _a4s_date = None
-        a3_cond = False
-        if is_time_range("06:30", "11:30"):
-            a3_cond = (soc >= 55)
-        else:
-            today = datetime.now().date()
-            # PLN padam saat AC ditahan A8: kembalikan AC selama masih di atas batas A4s
-            batas = 75 if _grid_outage and _a8_date == today else 80
-            a3_cond = soc > batas and _a4s_date != today
-        if a3_cond:
-            if ac_is_off() and debounce_ok("A3"):
-                trigger("A3", "DAY ON", [f"SOC={soc:.0f}%"], "AC ON", "ON")
-            return
+    batas = day_floor()
+    if check_timer("A4", ac_is_on() and soc <= batas, 300):
+        if debounce_ok("A4s"):
+            trigger("A4s", "DAY OFF", [f"SOC={soc:.0f}% <= batas {batas}% selama 5m"], "AC OFF", "OFF")
+    elif ac_is_off() and soc >= min(100, max(batas + DAY_ON_GAP, DAY_ON_MIN)) and debounce_ok("A3"):
+        trigger("A3", "DAY ON", [f"SOC={soc:.0f}% (batas {batas}%)"], "AC ON", "ON")
 
 # ================================================================
 # MQTT CALLBACKS
@@ -317,14 +341,18 @@ def on_message(client, userdata, msg):
 
 def main():
     global _client
-    log.info("BLUETTI AUTOMATION v3.2")
+    log.info("BLUETTI AUTOMATION v3.3")
     load_calibration()
     _client = mqtt.Client()
     _client.on_connect, _client.on_message = on_connect, on_message
     _client.connect(MQTT_BROKER, MQTT_PORT, 60)
     _client.loop_start()
+    threading.Thread(target=forecast_loop, daemon=True).start()
+    n = 0
     while True:
         check_rules()
+        if n % 30 == 0: write_batas(day_floor())
+        n += 1
         time.sleep(2)
 
 if __name__ == "__main__":
