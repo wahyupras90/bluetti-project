@@ -707,7 +707,7 @@ async function poll(){
 function draw(){
  const s=S,out=(s.ac_out||0)+(s.dc_out||0),net=Math.round((s.pv||0)-out),on=s.ac_on==='ON',known=on||s.ac_on==='OFF',mati=s.grid_v!=null&&s.grid_v<50;
  $('upd').textContent=s.time+', '+(s.fresh?'data baru':'data lama');
- warn(!s.fresh?'Data dari Bluetti berhenti masuk. Pi akan menyambungkan ulang dalam beberapa menit.':!s.auto_active?'Layanan otomasi mati. AC tidak diatur otomatis.':'');
+ warn(s.last_upd==='never'?'Pi baru menyala, menunggu data pertama dari Bluetti.':!s.fresh?'Data dari Bluetti berhenti masuk. Pi akan menyambungkan ulang dalam beberapa menit.':!s.auto_active?'Layanan otomasi mati. AC tidak diatur otomatis.':'');
  $('soc').textContent=nf(s.soc);$('ring').setAttribute('stroke-dasharray',(s.soc||0)+' 100');$('ring').setAttribute('stroke',s.soc<=40?'#ff8f85':'#4fd08c');
  $('tick').hidden=s.batas==null;if(s.batas!=null)$('tick').setAttribute('transform',`rotate(${s.batas*3.6} 180 143)`);
  const fl=(id,w,act)=>{const g=$(id);g.classList.toggle('on',act);g.style.setProperty('--d',Math.max(.35,1.6-w/500)+'s');};
@@ -897,4 +897,5 @@ if __name__ == "__main__":
     t.start()
     import time; time.sleep(1.5)
     print(f"Bluetti Dashboard :  http://0.0.0.0:{PORT}")
+    ThreadingHTTPServer.request_queue_size = 64  # bawaan 5: browser yang membuka banyak sambungan tertahan
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
