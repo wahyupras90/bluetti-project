@@ -30,7 +30,7 @@ PAUSE_FLAG     = "/tmp/automation_paused"
 
 DEBOUNCE_SEC   = 120
 STALE_SEC      = 300   # data lebih tua dari ini dianggap basi
-GRID_STABIL_SEC = 120  # PLN harus stabil selama ini sebelum AC dimatikan lagi (A7/A8), cegah hidup-mati berulang
+GRID_STABIL_SEC = 180  # PLN harus stabil selama ini sebelum AC dimatikan lagi (A7/A8), cegah hidup-mati berulang
 GRID_PADAM_SEC = 10    # PLN harus mati selama ini sebelum dianggap padam; kedipan diabaikan
 A6_RESUME_SOC  = 45    # setelah A2, A6 baru boleh ON lagi di SOC ini
 
