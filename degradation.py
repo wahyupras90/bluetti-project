@@ -10,7 +10,7 @@ Syarat (24 jam terakhir), siang maupun malam:
   - AC ON terus, tanpa celah data > 3 menit
   - SOC turun >= 10% dan minimal 25 titik
   - baterai penuh (>= 99%) minimal 60 menit, paling lama 30 jam sebelum penurunan itu
-  - energi baterai = keluaran - solar; solar <= 60% keluaran
+  - energi baterai = keluaran (termasuk perkiraan 5 W untuk Pi) - solar; solar <= 60% keluaran
 """
 
 import os, csv
@@ -26,6 +26,7 @@ FULL_SOC   = 99     # dianggap penuh
 FULL_TITIK = 60     # penuh minimal 60 menit (dalam 6 jam); menyentuh 99% sebentar tidak membetulkan persen
 FULL_JAM   = 30     # ukur paling lama 30 jam sesudah penuh; lewat dari itu persen meleset (data Des 2026)
 MAX_SOLAR  = 0.6    # solar paling banyak 60% dari keluaran
+DC_PI_W    = 5      # perkiraan beban Pi di port DC; Bluetti melaporkannya 0 W (turun ~3% per malam saat AC mati)
 BLUETTI_NOMINAL = 2048  # Wh kapasitas nominal Elite 200 V2
 
 def ensure_header():
@@ -56,7 +57,8 @@ def load_window():
                         pv     = float(row["pv"]) if row.get("pv") else None
                         ac_out = float(row.get("total_out") or row.get("ac_out") or 0)
                         ac_on  = row.get("ac_on","").upper()
-                        rows.append({"ts": ts, "soc": soc, "pv": pv, "ac_out": ac_out, "ac_on": ac_on})
+                        dc_pi  = 0 if float(row.get("dc_out") or 0) > 0 else DC_PI_W
+                        rows.append({"ts": ts, "soc": soc, "pv": pv, "ac_out": ac_out, "ac_on": ac_on, "dc_pi": dc_pi})
                     except: continue
         except: pass
     rows.sort(key=lambda r: r["ts"])
@@ -105,7 +107,7 @@ def validate_window(rows, now=None):
     keluar = solar = 0.0
     for p, q in zip(best, best[1:]):
         jam = (q["ts"] - p["ts"]).total_seconds() / 3600
-        keluar += (p["ac_out"] + q["ac_out"]) / 2 * jam
+        keluar += ((p["ac_out"] + q["ac_out"]) / 2 + p["dc_pi"]) * jam
         solar  += (p["pv"] + q["pv"]) / 2 * jam
     if solar > keluar * MAX_SOLAR:
         return False, f"solar terlalu besar ({solar:.0f} dari {keluar:.0f} Wh)", {}

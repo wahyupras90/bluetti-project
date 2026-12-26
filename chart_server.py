@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import paho.mqtt.client as mqtt
 
+DC_PI_W = 5  # perkiraan beban Pi di port DC; Bluetti melaporkannya 0 W
 CSV_FILE      = "/tmp/bluetti_history.csv"
 CSV_DISK      = os.path.expanduser("~/bluetti_history.csv")
 LOG_FILE      = os.path.expanduser("~/bluetti_log.txt")
@@ -201,7 +202,7 @@ def get_today():
             if jam >= 0.25: trend = round((last[-1]["soc"] - last[0]["soc"]) / jam, 1)
         _today_cache["val"] = {
             "pv":   sum(r["pv"] or 0 for r in today) / 60 / 1000,
-            "load": sum(r["ac_out"] for r in today) / 60 / 1000,
+            "load": sum(r["ac_out"] + DC_PI_W for r in today) / 60 / 1000,
             "trend": trend,
         }
         _today_cache["ts"] = _time.time()
@@ -510,7 +511,7 @@ def load_rules(hours):
 
 def calc_summary(rows):
     pv   = sum(r["pv"]     for r in rows if r["pv"]     is not None)/60/1000
-    load = sum((r.get("total_out") or r.get("ac_out") or 0) for r in rows)/60/1000
+    load = sum((r.get("total_out") or r.get("ac_out") or 0) + DC_PI_W for r in rows)/60/1000
     return {"pv":round(pv,3),"load":round(load,3),"diff":round(pv-load,3)}
 
 
@@ -707,15 +708,16 @@ async function poll(){
  try{const r=await fetch('/api/status',{signal:AbortSignal.timeout(12000)});if(!r.ok)throw 0;S=await r.json();draw();}
  catch(e){$('upd').textContent='Pi not responding';warn('The Pi is not responding. Values below may be out of date. Retrying automatically.');}
  setTimeout(poll,5000);}
+const DC_PI_W=5; // perkiraan beban Pi di port DC: Bluetti melaporkannya 0 W
 function draw(){
- const s=S,out=(s.ac_out||0)+(s.dc_out||0),net=Math.round((s.pv||0)-out),on=s.ac_on==='ON',known=on||s.ac_on==='OFF',mati=s.grid_v!=null&&s.grid_v<50;
+ const s=S,dcEst=s.dc_on==='ON'&&!(s.dc_out>0),dc=dcEst?DC_PI_W:(s.dc_out||0),dcT=s.dc_on==='ON'?(dcEst?'~':'')+W(dc):'off',out=(s.ac_out||0)+dc,net=Math.round((s.pv||0)-out),on=s.ac_on==='ON',known=on||s.ac_on==='OFF',mati=s.grid_v!=null&&s.grid_v<50;
  $('upd').textContent=s.time+', '+(s.fresh?'live':'stale');
  warn(s.last_upd==='never'?'The Pi just started. Waiting for the first data from Bluetti.':!s.fresh?'Bluetti stopped sending data. The Pi will reconnect within a few minutes.':!s.auto_active?'The automation service is down. AC is not being controlled.':'');
  $('soc').textContent=nf(s.soc);$('ring').setAttribute('stroke-dasharray',(s.soc||0)+' 100');$('ring').setAttribute('stroke',s.soc<=40?'#ff8f85':'#4fd08c');
  $('tick').hidden=s.batas==null;if(s.batas!=null)$('tick').setAttribute('transform',`rotate(${s.batas*3.6} 180 143)`);
  const fl=(id,w,act)=>{const g=$(id);g.classList.toggle('on',act);g.style.setProperty('--d',Math.max(.35,1.6-w/500)+'s');};
- fl('g-pv',s.pv||0,s.pv>0);fl('g-ac',s.ac_out||0,on&&s.ac_out>0);fl('g-dc',s.dc_out||0,s.dc_out>0);$('g-pln').setAttribute('class',mati?'off':s.grid_v!=null?'on':'');
- $('pv').textContent=W(s.pv);$('ac').textContent=on?W(s.ac_out):known?'Off':'--';$('dc').textContent=s.dc_on==='ON'?W(s.dc_out):'Off';$('grid').textContent=s.grid_v==null?'--':mati?'Outage':nf(s.grid_v)+' V';
+ fl('g-pv',s.pv||0,s.pv>0);fl('g-ac',s.ac_out||0,on&&s.ac_out>0);fl('g-dc',dc,dc>0);$('g-pln').setAttribute('class',mati?'off':s.grid_v!=null?'on':'');
+ $('pv').textContent=W(s.pv);$('ac').textContent=on?W(s.ac_out):known?'Off':'--';$('dc').textContent=dcT==='off'?'Off':dcT;$('grid').textContent=s.grid_v==null?'--':mati?'Outage':nf(s.grid_v)+' V';
  const rem=s.time_rem&&s.time_rem!=='--'?dur(s.time_rem):'';
  $('state').textContent=net>10?'Charging '+W(net):net<-10?'Discharging '+W(-net):'Battery idle';
  $('state2').textContent=mati?'Grid outage: AC turns off at 40%':s.batas==null?'':(on?'AC turns off at ':'White mark: AC is held below ')+s.batas+'%';
@@ -726,9 +728,9 @@ function draw(){
  const N=[['Net',sg(net)+' W',net>10?'into battery':net<-10?'out of battery':'balanced',net>10?'bat':net<-10?'load':''],
   ['Battery trend',tr==null?'--':sg(tr,1)+'%/h','average over the last hour',tr>0?'bat':''],
   [net>10?'Full in':'Time left',rem||'--',rem?'estimated by Bluetti':'battery is idle'],
-  ['Total load',W(out),'AC '+(on?W(s.ac_out):'off')+', DC '+(s.dc_on==='ON'?W(s.dc_out):'off'),'load'],
+  ['Total load',W(out),'AC '+(on?W(s.ac_out):'off')+', DC '+dcT+(dcEst?' (estimate)':''),'load'],
   ['Solar today',nf(s.pv_today,1)+' kWh',s.absorbed_pct==null?'':s.absorbed_pct+'% of forecast','sun'],
-  ['Used today',nf(s.load_today,1)+' kWh','from Bluetti','load'],
+  ['Used today',nf(s.load_today,1)+' kWh','includes ~5 W for the Pi','load'],
   ['Solar efficiency',eff==null?'--':eff+'%',eff==null?'no sun yet':'versus forecast right now','sun'],
   ['Grid',mati?'Outage':s.grid_v==null?'--':nf(s.grid_v,1)+' V',mati?'running on battery':s.grid_v<198?'slightly low':'normal',mati?'bad':''],
   ['Automation',!s.auto_active?'Down':s.auto_paused?'Paused':'Running',s.auto_paused?'only the 40% cutoff works':'controls AC by itself',!s.auto_active||s.auto_paused?'bad':'bat'],
