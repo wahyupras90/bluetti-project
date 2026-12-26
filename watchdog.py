@@ -3,6 +3,7 @@ import os, subprocess, csv
 from datetime import datetime, timedelta
 
 CSV_FILE    = "/tmp/bluetti_history.csv"
+CSV_DISK    = os.path.expanduser("~/bluetti_history.csv")
 LOG_FILE    = os.path.expanduser("~/bluetti_log.txt")
 RETRY_FILE  = "/tmp/bluetti_retries"
 STALE_MIN   = 10
@@ -38,9 +39,17 @@ def get_uptime_min():
             return float(f.read().split()[0]) / 60
     except: return 999
 
+def last_disk_ts():
+    """Baris terakhir arsip disk (cukup baca ujung berkas)."""
+    try:
+        with open(CSV_DISK, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 1000))
+            last = f.read().decode(errors="ignore").strip().splitlines()[-1]
+        return datetime.strptime(last.split(",")[0], "%Y-%m-%d %H:%M:%S")
+    except: return None
+
 def last_csv_ts():
-    if not os.path.exists(CSV_FILE):
-        return None
     try:
         last_row = None
         with open(CSV_FILE) as f:
@@ -49,7 +58,8 @@ def last_csv_ts():
         if last_row and last_row.get("timestamp"):
             return datetime.strptime(last_row["timestamp"], "%Y-%m-%d %H:%M:%S")
     except: pass
-    return None
+    # RAM kosong: history_logger baru saja memindahkan isinya ke disk (tiap jam)
+    return last_disk_ts()
 
 def service_active(name):
     try:
@@ -83,7 +93,7 @@ def main():
 
     last_ts = last_csv_ts()
     if last_ts is None:
-        elapsed_min = 999  # CSV kosong setelah grace period = BLE hang sejak awal
+        elapsed_min = 999  # RAM dan disk kosong setelah grace period = BLE hang sejak awal
     else:
         elapsed_min = (datetime.now() - last_ts).total_seconds() / 60
 
