@@ -6,12 +6,11 @@ Hitung kapasitas efektif baterai dari window discharge bersih
 Cron tiap jam:
   0 * * * * /home/wahyu/bluetti-desalvo/bin/python /home/wahyu/degradation.py
 
-Syarat window valid (30 menit terakhir):
-  - AC ON seluruhnya
-  - PV = 0 (murni dari baterai, tidak ada solar)
-  - Variasi beban < 10%
-  - SOC turun (discharge)
-  - Minimal 25 dari 30 data point tersedia
+Syarat (24 jam terakhir), siang maupun malam:
+  - AC ON terus, tanpa celah data > 3 menit
+  - SOC turun >= 10% dan minimal 25 titik
+  - baterai penuh (>= 99%) minimal 60 menit, paling lama 30 jam sebelum penurunan itu
+  - energi baterai = keluaran - solar; solar <= 60% keluaran
 """
 
 import os, csv
@@ -22,7 +21,11 @@ CSV_RAM    = "/tmp/bluetti_history.csv"
 DEG_FILE   = os.path.expanduser("~/bluetti_degradation.csv")
 WINDOW_MIN = 1440
 MIN_POINTS = 25
-LOAD_VAR   = 0.10   # variasi beban < 10%
+MIN_DROP   = 10     # SOC turun minimal 10%, supaya pembulatan persen kecil pengaruhnya
+FULL_SOC   = 99     # dianggap penuh
+FULL_TITIK = 60     # penuh minimal 60 menit (dalam 6 jam); menyentuh 99% sebentar tidak membetulkan persen
+FULL_JAM   = 30     # ukur paling lama 30 jam sesudah penuh; lewat dari itu persen meleset (data Des 2026)
+MAX_SOLAR  = 0.6    # solar paling banyak 60% dari keluaran
 BLUETTI_NOMINAL = 2048  # Wh kapasitas nominal Elite 200 V2
 
 def ensure_header():
@@ -35,8 +38,8 @@ def ensure_header():
             ])
 
 def load_window():
-    """Baca 24 jam terakhir dari history CSV (RAM + disk)."""
-    cutoff = datetime.now() - timedelta(minutes=WINDOW_MIN)
+    """Baca 24 jam terakhir + 30 jam sebelumnya (mencari kapan penuh) dari history CSV (RAM + disk)."""
+    cutoff = datetime.now() - timedelta(minutes=WINDOW_MIN, hours=FULL_JAM)
     rows = []
     seen = set()
     for path in [CSV_FILE, CSV_RAM]:
@@ -59,49 +62,58 @@ def load_window():
     rows.sort(key=lambda r: r["ts"])
     return rows
 
-def validate_window(rows):
-    """Cari segmen discharge terbaik dari data 24 jam."""
+def _segmen(rows):
+    """Deret AC ON tanpa celah > 3 menit; loncatan SOC >= 3% per titik memutus deret (hitungan persen meleset, bukan energi)."""
+    seg = []
+    for r in rows:
+        ok = r["soc"] is not None and r["pv"] is not None and r["ac_out"] > 10
+        if seg and (not ok or (r["ts"] - seg[-1]["ts"]).total_seconds() > 180 or abs(r["soc"] - seg[-1]["soc"]) >= 3):
+            yield seg
+            seg = []
+        if ok: seg.append(r)
+    if seg: yield seg
+
+def _turun(seg):
+    """(awal, akhir) penurunan SOC terbesar, dihitung dari pergantian persen ke pergantian persen."""
+    best, i = None, 0
+    for j in range(1, len(seg)):
+        if seg[j]["soc"] >= seg[i]["soc"]:
+            i = j                      # puncak terakhir
+        elif best is None or seg[i]["soc"] - seg[j]["soc"] > seg[best[0]]["soc"] - seg[best[1]]["soc"]:
+            best = (i, j)
+    return best and seg[best[0] + 1:best[1] + 1]
+
+def validate_window(rows, now=None):
+    """Cari penurunan SOC terbesar dalam 24 jam; energi baterai = keluaran dikurangi solar."""
     if not rows:
         return False, "tidak ada data", {}
-
-    candidates = [r for r in rows
-                  if r["pv"] is not None and r["pv"] < 5
-                  and r["ac_out"] > 10
-                  and r["soc"] is not None]
-
-    if len(candidates) < MIN_POINTS:
-        return False, f"data valid kurang ({len(candidates)}/{MIN_POINTS})", {}
-
-    # Cari segmen berurutan (max gap 3 menit)
-    segments = []
-    seg = [candidates[0]]
-    for i in range(1, len(candidates)):
-        gap = (candidates[i]["ts"] - candidates[i-1]["ts"]).seconds
-        if gap <= 180:
-            seg.append(candidates[i])
-        else:
-            if len(seg) >= MIN_POINTS: segments.append(seg)
-            seg = [candidates[i]]
-    if len(seg) >= MIN_POINTS: segments.append(seg)
-
-    if not segments:
-        return False, f"tidak ada segmen berurutan >= {MIN_POINTS} titik", {}
-
-    best = max(segments, key=lambda s: s[0]["soc"] - s[-1]["soc"])
-    soc_start = best[0]["soc"]
-    soc_end   = best[-1]["soc"]
+    awal = (now or datetime.now()) - timedelta(minutes=WINDOW_MIN)
+    penuh = [r["ts"] for r in rows if r["soc"] is not None and r["soc"] >= FULL_SOC]
+    penuh = [p for i, p in enumerate(penuh) if i + 1 >= FULL_TITIK and p - penuh[i + 1 - FULL_TITIK] <= timedelta(hours=6)]
+    if not penuh:
+        return False, f"baterai belum penuh 1 jam dalam {FULL_JAM} jam terakhir, persen tidak bisa dipercaya", {}
+    calon = [t for t in map(_turun, _segmen([r for r in rows if r["ts"] >= awal])) if t and len(t) >= MIN_POINTS
+             and any(timedelta(0) <= t[0]["ts"] - p <= timedelta(hours=FULL_JAM) for p in penuh)]
+    if not calon:
+        return False, "tidak ada penurunan SOC yang cukup panjang", {}
+    best = max(calon, key=lambda t: t[0]["soc"] - t[-1]["soc"])
+    soc_start, soc_end = best[0]["soc"], best[-1]["soc"]
     delta_soc = soc_start - soc_end
+    if delta_soc < MIN_DROP:
+        return False, f"SOC hanya turun {delta_soc:.0f}% (min {MIN_DROP}%)", {}
 
-    if delta_soc < 1.0:
-        return False, f"delta SOC terlalu kecil ({delta_soc:.1f}%)", {}
-
-    duration_h = (best[-1]["ts"] - best[0]["ts"]).seconds / 3600
-    loads = [r["ac_out"] for r in best]
-    avg_load = sum(loads) / len(loads)
-    eff_capacity = round(avg_load * duration_h / (delta_soc / 100))
+    keluar = solar = 0.0
+    for p, q in zip(best, best[1:]):
+        jam = (q["ts"] - p["ts"]).total_seconds() / 3600
+        keluar += (p["ac_out"] + q["ac_out"]) / 2 * jam
+        solar  += (p["pv"] + q["pv"]) / 2 * jam
+    if solar > keluar * MAX_SOLAR:
+        return False, f"solar terlalu besar ({solar:.0f} dari {keluar:.0f} Wh)", {}
+    duration_h = (best[-1]["ts"] - best[0]["ts"]).total_seconds() / 3600
+    bersih = keluar - solar
     return True, "OK", {
-        "eff_capacity": eff_capacity,
-        "avg_load": round(avg_load, 1),
+        "eff_capacity": round(bersih / (delta_soc / 100)),
+        "avg_load": round(bersih / duration_h, 1),      # beban bersih dari baterai
         "soc_start": soc_start, "soc_end": soc_end,
         "delta_soc": delta_soc,
         "duration_min": round(duration_h * 60),
