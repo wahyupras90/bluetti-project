@@ -333,6 +333,7 @@ def on_message(client, userdata, msg):
         else:
             key = {TOPIC_SOC: "soc", TOPIC_PV: "pv", TOPIC_AC_OUT: "ac_out", TOPIC_GRID_V: "grid_v"}.get(msg.topic)
             val = float(payload)
+            if key == "soc" and not 0 <= val <= 100: return   # pembacaan rusak (pernah 12338%), pakai nilai terakhir
     except ValueError:
         return
     if key is None: return
